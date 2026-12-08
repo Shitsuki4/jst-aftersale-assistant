@@ -97,7 +97,7 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; Flags: checkedonce
 Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
-Source: "{#AppDir}\*"; DestDir: "{app}"; Components: app; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#AppDir}\*"; DestDir: "{app}"; Excludes: "data\*,videos\*,webview2-profile\*"; Components: app; Flags: ignoreversion recursesubdirs createallsubdirs
 #if FileExists(AddBackslash(RuntimeDir) + "ffmpeg\ffmpeg.exe")
 Source: "{#RuntimeDir}\ffmpeg\*"; DestDir: "{localappdata}\AfterSaleAssistant\runtime\ffmpeg"; Components: ffmpeg; Flags: ignoreversion recursesubdirs createallsubdirs
 #endif

@@ -72,7 +72,11 @@ if ($WithRuntime) {
   }
 }
 
-# 生成便携版 ZIP
+# 生成便携版 ZIP（清理可能残留的测试运行数据目录）
+foreach ($d in @("data", "videos", "webview2-profile")) {
+  $p = Join-Path $AppDist $d
+  if (Test-Path $p) { Remove-Item -Recurse -Force $p }
+}
 $ZipOut = Join-Path $Root "dist\聚水潭售后收货助手-Portable-v$Version.zip"
 if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }
 Compress-Archive -Path "$AppDist\*" -DestinationPath $ZipOut -Force
