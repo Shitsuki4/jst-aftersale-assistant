@@ -2,7 +2,7 @@
 
 参考 [jst-batch-inbound](https://github.com/Shitsuki4/jst-batch-inbound) 的登录机制、方向 C 卡片工作台 UI、独立桌面封装与开箱视频举证设计，基于聚水潭三方仓**售后扫描登记**真实接口开发。
 
-当前版本：**v1.0.0**　·　[GitHub Releases 下载](https://github.com/Shitsuki4/jst-aftersale-assistant/releases)
+当前版本：**v1.0.1**　·　[GitHub Releases 下载](https://github.com/Shitsuki4/jst-aftersale-assistant/releases)
 
 - **独立桌面程序**：内置 WebView2 桌面窗口封装（`AfterSaleAssistant.exe`），**不依赖外部浏览器**。
 - **智能安装包**：集成 FFmpeg 录像转码组件与 WebView2 运行时；安装时自动检测当前电脑环境，**如已存在录像/运行组件（包括已装过参考收货小助手的共享组件），自动跳过组件安装，仅安装程序本体**。
@@ -13,9 +13,9 @@
 
 | 文件 | 适用场景 | 官方直链 | 国内加速（gh-proxy.com） |
 | --- | --- | --- | --- |
-| `AfterSaleAssistant-Setup-v1.0.0.exe` | **推荐**。智能环境检测安装包（集成 FFmpeg + WebView2，已有组件自动跳过仅装本体） | [下载](https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.0/AfterSaleAssistant-Setup-v1.0.0.exe) | [加速下载](https://gh-proxy.com/https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.0/AfterSaleAssistant-Setup-v1.0.0.exe) |
-| `AfterSaleAssistant-Portable-v1.0.0.zip` | 免安装便携版（自动复用本机 FFmpeg 与 WebView2） | [下载](https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.0/AfterSaleAssistant-Portable-v1.0.0.zip) | [加速下载](https://gh-proxy.com/https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.0/AfterSaleAssistant-Portable-v1.0.0.zip) |
-| `SHA256SUMS.txt` | SHA-256 校验值 | [查看](https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.0/SHA256SUMS.txt) | [加速查看](https://gh-proxy.com/https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.0/SHA256SUMS.txt) |
+| `AfterSaleAssistant-Setup-v1.0.1.exe` | **推荐**。智能环境检测安装包（集成 FFmpeg + WebView2，已有组件自动跳过仅装本体） | [下载](https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.1/AfterSaleAssistant-Setup-v1.0.1.exe) | [加速下载](https://gh-proxy.com/https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.1/AfterSaleAssistant-Setup-v1.0.1.exe) |
+| `AfterSaleAssistant-Portable-v1.0.1.zip` | 免安装便携版（自动复用本机 FFmpeg 与 WebView2） | [下载](https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.1/AfterSaleAssistant-Portable-v1.0.1.zip) | [加速下载](https://gh-proxy.com/https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.1/AfterSaleAssistant-Portable-v1.0.1.zip) |
+| `SHA256SUMS.txt` | SHA-256 校验值 | [查看](https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.1/SHA256SUMS.txt) | [加速查看](https://gh-proxy.com/https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.1/SHA256SUMS.txt) |
 
 ## 核心功能
 
@@ -49,11 +49,11 @@
 ```powershell
 pip install -r requirements.txt
 # 仅打包本体 EXE + 便携 ZIP
-.\build.ps1 -Version "1.0.0"
+.\build.ps1 -Version "1.0.1"
 
 # 下载并集成 FFmpeg + WebView2 组件，并调用 Inno Setup 6 编译智能安装包
-.\build.ps1 -Version "1.0.0" -WithRuntime
+.\build.ps1 -Version "1.0.1" -WithRuntime
 ```
 
 ### 2. GitHub Actions 自动编译发布
-推送代码到 `main` 分支，或推送 `v1.0.0` 标签，GitHub Actions（`.github/workflows/build-release.yml`）会自动在 `windows-latest` 上编译独立 `.exe`、集成 FFmpeg & WebView2 组件、生成智能环境检测 Windows 安装包并自动发布到 **GitHub Releases**。
+推送代码到 `main` 分支时，GitHub Actions 会构建 Windows 安装包和便携包，供下载构建产物。推送版本标签（例如 `v1.0.1`）时，工作流还会将安装包、便携包和 SHA-256 校验文件发布到 **GitHub Releases**。
