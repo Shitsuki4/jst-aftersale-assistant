@@ -24,12 +24,8 @@
     canvas: null,
     ctx: null,
     drawTimer: null,
-    recorder: null,
-    activeVideoId: null,
-    activeTracking: "",
-    recStartAt: 0,
+    recording: null,
     timerInterval: null,
-    uploadChain: Promise.resolve(),
     overlay: {
       tracking: "",
       owner: "",
@@ -37,6 +33,41 @@
       skuInfo: "",
     },
   };
+
+  let operations = Promise.resolve();
+  function queueOperation(action) {
+    const result = operations.then(action);
+    operations = result.catch(() => {});
+    return result;
+  }
+
+  async function mediaRequest(url, options, message) {
+    let response;
+    try {
+      response = await fetch(url, { ...options, signal: AbortSignal.timeout(15000) });
+    } catch {
+      throw new Error(message);
+    }
+    const data = await response.json().catch(() => null);
+    if (!response.ok || data?.ok !== true) throw new Error(data?.msg || message);
+    return data;
+  }
+
+  function postMedia(url, body, message) {
+    return mediaRequest(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }, message);
+  }
+
+  function isReady() {
+    return Boolean(state.stream?.active);
+  }
+
+  function isRecording() {
+    return state.recording?.recorder.state === "recording";
+  }
 
   // ---------------- Web Audio 提示音 ----------------
   let audioCtx = null;
@@ -101,24 +132,24 @@
     const btnTopStop = document.getElementById("btn-top-stop-rec");
     const placeholder = document.getElementById("cam-placeholder");
 
-    const isReady = Boolean(state.stream);
-    const isRec = Boolean(state.recorder && state.recorder.state === "recording");
+    const ready = isReady();
+    const isRec = isRecording();
 
-    if (placeholder) placeholder.hidden = isReady;
+    if (placeholder) placeholder.hidden = ready;
     if (btnRec) btnRec.hidden = isRec;
     if (btnStop) btnStop.hidden = !isRec;
     if (btnSideStop) btnSideStop.hidden = !isRec;
     if (btnTopStop) btnTopStop.hidden = !isRec;
 
-    const cls = isRec ? "rec-dot rec" : isReady ? "rec-dot ready" : "rec-dot";
+    const cls = isRec ? "rec-dot rec" : ready ? "rec-dot ready" : "rec-dot";
     if (sideDot) sideDot.className = cls;
     if (dockDot) dockDot.className = cls;
 
     if (isRec) {
       if (sideTitle) sideTitle.textContent = "视频举证 · 正在录制";
-      if (sideSub) sideSub.textContent = `当前单号：${state.activeTracking || "手动录像"}`;
-      if (dockTitle) dockTitle.textContent = `REC · ${state.activeTracking || "手动录像"}`;
-    } else if (isReady) {
+      if (sideSub) sideSub.textContent = `当前单号：${state.recording.tracking || "手动录像"}`;
+      if (dockTitle) dockTitle.textContent = `REC · ${state.recording.tracking || "手动录像"}`;
+    } else if (ready) {
       if (sideTitle) sideTitle.textContent = "视频举证 · 摄像头就绪";
       if (sideSub) sideSub.textContent = state.settings.auto_record ? "扫码即自动开录并叠加水印" : "自动录像已关闭，可手动开录";
       if (dockTitle) dockTitle.textContent = "摄像头监控 · 就绪";
@@ -158,19 +189,20 @@
     ctx.drawImage(v, -rw / 2, -rh / 2, rw, rh);
     ctx.restore();
 
+    const overlay = state.recording?.overlay || state.overlay;
     // 顶部水印条
     const topParts = [];
-    if (state.recorder && state.recorder.state === "recording") {
+    if (isRecording()) {
       topParts.push("● REC");
     }
     if (state.settings.overlay_time) {
       topParts.push(formatNow());
     }
-    if (state.settings.overlay_tracking && state.overlay.tracking) {
-      topParts.push(`单号: ${state.overlay.tracking}`);
+    if (state.settings.overlay_tracking && overlay.tracking) {
+      topParts.push(`单号: ${overlay.tracking}`);
     }
-    if (state.settings.overlay_owner && state.overlay.owner) {
-      topParts.push(`商家: ${state.overlay.owner}`);
+    if (state.settings.overlay_owner && overlay.owner) {
+      topParts.push(`商家: ${overlay.owner}`);
     }
 
     const fontSize = Math.max(16, Math.round(ch * 0.032));
@@ -191,11 +223,11 @@
 
     // 底部水印条（原单信息 + 最新商品）
     const botParts = [];
-    if (state.settings.overlay_order && state.overlay.orderInfo) {
-      botParts.push(state.overlay.orderInfo);
+    if (state.settings.overlay_order && overlay.orderInfo) {
+      botParts.push(overlay.orderInfo);
     }
-    if (state.settings.overlay_sku && state.overlay.skuInfo) {
-      botParts.push(state.overlay.skuInfo);
+    if (state.settings.overlay_sku && overlay.skuInfo) {
+      botParts.push(overlay.skuInfo);
     }
     if (botParts.length) {
       const barH = Math.round(fontSize * 1.85);
@@ -212,11 +244,11 @@
     return devices.filter((d) => d.kind === "videoinput");
   }
 
-  async function startCamera() {
+  async function openCamera() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error("当前浏览器不支持摄像头访问（请使用 Edge / Chrome 打开 localhost）");
     }
-    stopCameraOnly();
+    closeCamera();
     const [w, h] = parseRes(state.settings.resolution);
     const fps = Number(state.settings.fps) || 24;
     const videoConstraint = {
@@ -246,7 +278,12 @@
       state.videoEl.playsInline = true;
     }
     state.videoEl.srcObject = stream;
-    await state.videoEl.play();
+    try {
+      await state.videoEl.play();
+    } catch (error) {
+      closeCamera();
+      throw error;
+    }
 
     state.canvas = document.getElementById("cam-canvas");
     state.ctx = state.canvas.getContext("2d");
@@ -260,7 +297,7 @@
     return true;
   }
 
-  function stopCameraOnly() {
+  function closeCamera() {
     if (state.drawTimer) {
       clearInterval(state.drawTimer);
       state.drawTimer = null;
@@ -269,7 +306,25 @@
       state.stream.getTracks().forEach((t) => t.stop());
       state.stream = null;
     }
+    if (state.videoEl) state.videoEl.srcObject = null;
     updateStatusUI();
+  }
+
+  function startCamera() {
+    return queueOperation(async () => {
+      await finishRecording({ reason: "switch" });
+      return openCamera();
+    });
+  }
+
+  function stopCameraOnly() {
+    return queueOperation(async () => {
+      try {
+        await finishRecording();
+      } finally {
+        closeCamera();
+      }
+    });
   }
 
   function pickMimeType() {
@@ -285,171 +340,243 @@
     return "video/webm";
   }
 
-  async function startRecording(meta = {}) {
-    if (!state.stream) {
-      await startCamera();
-    }
-    if (state.recorder && state.recorder.state === "recording") {
-      await stopRecording({ reason: "switch" });
-    }
-    const tracking = String(meta.tracking_no || state.overlay.tracking || "").trim();
-    const mimeType = pickMimeType();
+  function matchesRecording(session, meta) {
+    return session.tracking === String(meta.tracking_no || "").trim()
+      && session.ownerId === Number(meta.owner_co_id || 0);
+  }
 
-    const resp = await fetch("/api/video/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        tracking_no: tracking,
-        owner_co_id: meta.owner_co_id || 0,
-        owner_name: meta.owner_name || state.overlay.owner || "",
-        order_soid: meta.order_soid || "",
-        mime_type: mimeType,
-      }),
-    }).then((r) => r.json());
+  function startRecording(meta = {}) {
+    const requested = {
+      tracking_no: String(meta.tracking_no ?? state.overlay.tracking).trim(),
+      owner_co_id: Number(meta.owner_co_id || 0),
+      owner_name: String(meta.owner_name ?? state.overlay.owner).trim(),
+      order_soid: String(meta.order_soid || ""),
+    };
+    const overlay = { ...state.overlay, tracking: requested.tracking_no, owner: requested.owner_name };
+    return queueOperation(async () => {
+      if (state.recording && !state.recording.error && isRecording() && matchesRecording(state.recording, requested)) {
+        return state.recording.id;
+      }
+      await finishRecording({ reason: "switch" });
+      if (!isReady()) await openCamera();
+      if (!window.MediaRecorder || !state.canvas.captureStream) throw new Error("当前浏览器不支持录像");
 
-    if (!resp.ok) throw new Error(resp.msg || "无法创建录像文件");
-    const vid = resp.id;
-    state.activeVideoId = vid;
-    state.activeTracking = tracking;
-    state.recStartAt = Date.now();
-    state.uploadChain = Promise.resolve();
+      const mimeType = pickMimeType();
+      const canvasStream = state.canvas.captureStream(Number(state.settings.fps) || 24);
+      let recorder, resp;
+      try {
+        recorder = new MediaRecorder(canvasStream, { mimeType, videoBitsPerSecond: 1800000 });
+        resp = await postMedia("/api/video/start", {
+          ...requested, mime_type: recorder.mimeType || mimeType,
+        }, "无法创建录像文件");
+        if (!Number.isSafeInteger(resp.id) || resp.id <= 0) throw new Error("服务端未返回有效的录像编号");
+      } catch (error) {
+        canvasStream.getTracks().forEach((track) => track.stop());
+        throw error;
+      }
 
-    const fps = Number(state.settings.fps) || 24;
-    const canvasStream = state.canvas.captureStream(fps);
-    const rec = new MediaRecorder(canvasStream, {
-      mimeType,
-      videoBitsPerSecond: 1800000,
-    });
-    state.recorder = rec;
-
-    rec.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) {
-        const blob = ev.data;
-        state.uploadChain = state.uploadChain.then(async () => {
+      const session = {
+        id: resp.id,
+        recorder,
+        canvasStream,
+        tracking: requested.tracking_no,
+        ownerId: requested.owner_co_id,
+        overlay,
+        startedAt: Date.now(),
+        bytes: 0,
+        uploads: Promise.resolve(),
+        error: null,
+        uploadFailed: false,
+        started: false,
+        stopping: false,
+        stopAt: null,
+      };
+      const cameraTracks = state.stream.getTracks();
+      const onTrackEnded = () => interruptRecording(session, "摄像头已断开");
+      session.removeTrackListeners = () => {
+        for (const track of cameraTracks) track.removeEventListener("ended", onTrackEnded);
+      };
+      for (const track of cameraTracks) track.addEventListener("ended", onTrackEnded);
+      session.stopped = new Promise((resolve) => {
+        recorder.addEventListener("stop", () => {
+          session.stopAt = Date.now();
+          resolve();
+          if (!session.stopping) interruptRecording(session, "录像意外停止");
+        }, { once: true });
+      });
+      recorder.addEventListener("error", (event) => {
+        interruptRecording(session, event.error?.message || "录像设备发生错误");
+      });
+      recorder.addEventListener("dataavailable", ({ data }) => {
+        if (!data?.size) return;
+        session.uploads = session.uploads.then(async () => {
+          if (session.uploadFailed) return;
           try {
-            await fetch(`/api/video/chunk?id=${vid}`, {
+            const response = await mediaRequest(`/api/video/chunk?id=${session.id}&offset=${session.bytes}`, {
               method: "POST",
               headers: { "Content-Type": "application/octet-stream" },
-              body: blob,
-            });
-          } catch {}
+              body: data,
+            }, "录像分片上传失败");
+            if (response.id !== session.id || response.size_bytes !== session.bytes + data.size) {
+              throw new Error("服务端未确认完整的录像分片");
+            }
+            session.bytes = response.size_bytes;
+          } catch (error) {
+            session.uploadFailed = true;
+            interruptRecording(session, error.message);
+          }
         });
-      }
-    };
+      });
 
-    rec.start(2500);
-    beep("rec");
-    const timerEl = document.getElementById("dock-timer");
-    const topTimerEl = document.getElementById("top-rec-timer");
-    if (state.timerInterval) clearInterval(state.timerInterval);
-    state.timerInterval = setInterval(() => {
-      const txt = formatElapsed((Date.now() - state.recStartAt) / 1000);
-      if (timerEl) timerEl.textContent = txt;
-      if (topTimerEl) topTimerEl.textContent = txt;
-    }, 500);
-    updateStatusUI();
-    return vid;
-  }
-
-  async function stopRecording(extra = {}) {
-    const rec = state.recorder;
-    const vid = state.activeVideoId;
-    if (!rec || !vid) return null;
-
-    if (state.timerInterval) {
-      clearInterval(state.timerInterval);
-      state.timerInterval = null;
-    }
-    const timerEl = document.getElementById("dock-timer");
-    if (timerEl) timerEl.textContent = "";
-
-    const durationSec = (Date.now() - state.recStartAt) / 1000;
-    state.recorder = null;
-    state.activeVideoId = null;
-    state.activeTracking = "";
-
-    await new Promise((resolve) => {
-      if (rec.state === "inactive") return resolve();
-      rec.addEventListener("stop", resolve, { once: true });
+      state.recording = session;
+      drawFrame();
       try {
-        rec.stop();
-      } catch {
-        resolve();
+        recorder.start(2500);
+        session.started = true;
+      } catch (error) {
+        session.error = `录像启动失败：${error.message}`;
+        await finishRecording();
       }
+      beep("rec");
+      const timerEl = document.getElementById("dock-timer");
+      const topTimerEl = document.getElementById("top-rec-timer");
+      state.timerInterval = setInterval(() => {
+        const elapsed = formatElapsed((Date.now() - session.startedAt) / 1000);
+        if (timerEl) timerEl.textContent = elapsed;
+        if (topTimerEl) topTimerEl.textContent = elapsed;
+      }, 500);
+      updateStatusUI();
+      return session.id;
     });
-
-    await state.uploadChain;
-    await fetch("/api/video/finish", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        id: vid,
-        duration_sec: durationSec,
-        sku_summary: extra.sku_summary || state.overlay.skuInfo || "",
-        receipt_id: extra.receipt_id || null,
-      }),
-    }).catch(() => {});
-
-    updateStatusUI();
-    if (extra.reason !== "switch") beep("saved");
-    return vid;
   }
 
-  async function cancelRecording() {
-    const rec = state.recorder;
-    const vid = state.activeVideoId;
-    if (!rec || !vid) return false;
-
-    if (state.timerInterval) {
-      clearInterval(state.timerInterval);
-      state.timerInterval = null;
-    }
-    const timerEl = document.getElementById("dock-timer");
-    if (timerEl) timerEl.textContent = "";
-
-    state.recorder = null;
-    state.activeVideoId = null;
-    state.activeTracking = "";
-
-    await new Promise((resolve) => {
-      if (rec.state === "inactive") return resolve();
-      rec.addEventListener("stop", resolve, { once: true });
-      try {
-        rec.stop();
-      } catch {
-        resolve();
-      }
+  function interruptRecording(session, message) {
+    if (session.error) return;
+    session.error = message;
+    if (session.stopping) return;
+    queueOperation(() => finishRecording({ video_id: session.id })).catch((error) => {
+      window.dispatchEvent(new CustomEvent("camera-recording-error", {
+        detail: { msg: error.message, videoId: session.id },
+      }));
     });
-
-    await state.uploadChain;
-    await fetch(`/api/videos?id=${vid}`, { method: "DELETE" }).catch(() => {});
-    updateStatusUI();
-    return true;
   }
 
-  async function capturePhoto() {
-    if (!state.stream || !state.canvas) {
-      throw new Error("请先开启摄像头后再拍照存证");
+  async function drainRecording(session) {
+    session.stopping = true;
+    session.removeTrackListeners();
+    try {
+      if (session.recorder.state !== "inactive") session.recorder.stop();
+      if (session.started) await session.stopped;
+    } catch (error) {
+      session.error ||= `录像停止失败：${error.message}`;
+    } finally {
+      session.canvasStream.getTracks().forEach((track) => track.stop());
     }
+    await session.uploads;
+  }
+
+  function clearRecording() {
+    clearInterval(state.timerInterval);
+    state.timerInterval = null;
+    for (const id of ["dock-timer", "top-rec-timer"]) {
+      const element = document.getElementById(id);
+      if (element) element.textContent = "";
+    }
+    state.recording = null;
     drawFrame();
-    const dataUrl = state.canvas.toDataURL("image/png");
-    const resp = await fetch("/api/photo/save", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        image_data: dataUrl,
-        tracking_no: state.overlay.tracking || "",
-        owner_name: state.overlay.owner || "",
-        video_id: state.activeVideoId,
-      }),
-    }).then((r) => r.json());
-    if (!resp.ok) throw new Error(resp.msg || "拍照保存失败");
-    beep("ok");
-    return resp;
+    updateStatusUI();
+  }
+
+  async function finishRecording(extra = {}) {
+    const session = state.recording;
+    if (!session || (extra.video_id != null && extra.video_id !== session.id)) return null;
+    try {
+      await drainRecording(session);
+      const body = {
+        id: session.id,
+        duration_sec: ((session.stopAt || Date.now()) - session.startedAt) / 1000,
+        sku_summary: extra.sku_summary ?? session.overlay.skuInfo,
+        expected_size_bytes: session.bytes,
+        interrupted: Boolean(session.error || !session.bytes),
+      };
+      let result;
+      try {
+        result = await postMedia("/api/video/finish", body, "录像保存失败");
+      } catch {
+        result = await postMedia("/api/video/finish", body, "录像保存失败");
+      }
+      if (result.id !== session.id) throw new Error("服务端未确认录像状态");
+      if (result.status === "interrupted") {
+        throw new Error(`${session.error || "录像数据不完整"}。已保留收到的录像数据，可在举证列表查看。`);
+      }
+      if (body.interrupted || result.status !== "saved" || result.recorded_size_bytes !== session.bytes) {
+        throw new Error("服务端未确认完整录像，请在举证列表检查。");
+      }
+      if (extra.receipt_id && result.receipt_id !== extra.receipt_id) {
+        throw new Error("录像已保存，未能关联本次收货记录。");
+      }
+      if (extra.reason !== "switch") beep("saved");
+      return session.id;
+    } catch (error) {
+      beep("err");
+      throw error;
+    } finally {
+      clearRecording();
+    }
+  }
+
+  function stopRecording(extra = {}) {
+    return queueOperation(() => finishRecording(extra));
+  }
+
+  function cancelRecording(extra = {}) {
+    return queueOperation(async () => {
+      const session = state.recording;
+      if (!session || (extra.video_id != null && extra.video_id !== session.id)) return false;
+      await drainRecording(session);
+      try {
+        const response = await mediaRequest(`/api/videos?id=${session.id}`, { method: "DELETE" }, "录像删除失败");
+        if (response.id !== session.id) throw new Error("服务端未确认录像删除");
+        return true;
+      } catch (error) {
+        session.error ||= error.message;
+        await finishRecording();
+        throw error;
+      } finally {
+        clearRecording();
+      }
+    });
+  }
+
+  function capturePhoto() {
+    return queueOperation(async () => {
+      if (!isReady() || !state.canvas || state.videoEl.readyState < 2) {
+        throw new Error("请先开启摄像头后再拍照存证");
+      }
+      const session = state.recording;
+      const overlay = session?.overlay || state.overlay;
+      drawFrame();
+      const response = await postMedia("/api/photo/save", {
+        image_data: state.canvas.toDataURL("image/png"),
+        tracking_no: overlay.tracking,
+        owner_name: overlay.owner,
+        video_id: session?.id,
+        owner_co_id: session?.ownerId,
+      }, "拍照保存失败");
+      if (!Number.isSafeInteger(response.id) || response.id <= 0 || !(response.size_bytes > 0)) {
+        throw new Error("服务端未确认照片已保存");
+      }
+      beep("ok");
+      return response;
+    });
   }
 
   function setOverlay(patch) {
     Object.assign(state.overlay, patch || {});
+    const session = state.recording;
+    if (session && state.overlay.tracking === session.tracking && state.overlay.owner === session.overlay.owner) {
+      Object.assign(session.overlay, state.overlay);
+    }
   }
 
   function applySettings(cfg) {
@@ -515,8 +642,13 @@
     applySettings,
     showDock,
     initDockDrag,
-    isRecording: () => Boolean(state.recorder && state.recorder.state === "recording"),
-    isReady: () => Boolean(state.stream),
-    activeVideoId: () => state.activeVideoId,
+    isRecording,
+    isReady,
+    activeVideoId: (meta) => {
+      const session = state.recording;
+      return isRecording() && !session.error && !session.stopping && (!meta || matchesRecording(session, meta))
+        ? session.id
+        : null;
+    },
   };
 })();

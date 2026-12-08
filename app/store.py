@@ -5,6 +5,8 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import closing
 
 
 DEFAULT_VIDEO_SETTINGS = {
@@ -30,6 +32,7 @@ DEFAULT_VIDEO_SETTINGS = {
 class Store:
     def __init__(self, db_path: str):
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        self._db_path = db_path
         self._lock = threading.Lock()
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
@@ -71,7 +74,8 @@ class Store:
                     total_good INTEGER NOT NULL DEFAULT 0,
                     total_defective INTEGER NOT NULL DEFAULT 0,
                     video_id INTEGER,
-                    items_json TEXT NOT NULL DEFAULT '[]'
+                    items_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'confirmed'
                 );
                 CREATE INDEX IF NOT EXISTS idx_receipt_tracking ON receipt_record(tracking_no);
                 CREATE INDEX IF NOT EXISTS idx_receipt_created ON receipt_record(created_at);
@@ -88,6 +92,7 @@ class Store:
                     rel_path TEXT NOT NULL,
                     mime_type TEXT NOT NULL DEFAULT 'video/webm',
                     size_bytes INTEGER NOT NULL DEFAULT 0,
+                    recorded_size_bytes INTEGER,
                     duration_sec REAL NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'recording',
                     receipt_id INTEGER
@@ -119,7 +124,14 @@ class Store:
                 );
                 """
             )
-            self.db.commit()
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                receipt_columns = self.db.execute("PRAGMA table_info(receipt_record)").fetchall()
+                if not any(row["name"] == "status" for row in receipt_columns):
+                    self.db.execute("ALTER TABLE receipt_record ADD COLUMN status TEXT NOT NULL DEFAULT 'confirmed'")
+                video_columns = self.db.execute("PRAGMA table_info(video_clip)").fetchall()
+                if not any(row["name"] == "recorded_size_bytes" for row in video_columns):
+                    self.db.execute("ALTER TABLE video_clip ADD COLUMN recorded_size_bytes INTEGER")
 
     def get_kv(self, k: str, default: str = "") -> str:
         with self._lock:
@@ -169,16 +181,16 @@ class Store:
         self.set_kv("video_settings", json.dumps(cfg, ensure_ascii=False))
         return cfg
 
-    def add_receipt(self, rec: dict) -> int:
-        with self._lock:
+    def add_receipt(self, rec: dict, *, pending: bool = False) -> int:
+        with self._lock, self.db:
             cur = self.db.execute(
                 """
                 INSERT INTO receipt_record (
                     created_at, operator, owner_co_id, owner_name, tracking_no,
                     is_info_order, order_oid, order_soid, order_type, lc_name,
                     question_type, remark, as_ids_json, io_ids_json, no_info_as_id,
-                    message, total_good, total_defective, video_id, items_json
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    message, total_good, total_defective, video_id, items_json, status
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     rec["created_at"],
@@ -199,21 +211,63 @@ class Store:
                     rec.get("message") or "",
                     int(rec.get("total_good") or 0),
                     int(rec.get("total_defective") or 0),
-                    rec.get("video_id"),
+                    int(rec["video_id"]) if rec.get("video_id") else None,
                     json.dumps(rec.get("items") or [], ensure_ascii=False),
+                    "pending" if pending else "confirmed",
                 ),
             )
             rid = cur.lastrowid
-            if rec.get("video_id"):
-                self.db.execute(
-                    "UPDATE video_clip SET receipt_id=? WHERE id=?",
-                    (rid, int(rec["video_id"])),
-                )
-            self.db.commit()
+            if not pending:
+                self._link_receipt_video(rid)
             return rid
 
-    def list_receipts(self, keyword: str = "", date_from: str = "", date_to: str = "", limit: int = 200) -> list[dict]:
-        where = []
+    def confirm_receipt(self, receipt_id: int, result: dict) -> bool:
+        with self._lock, self.db:
+            cur = self.db.execute(
+                """
+                UPDATE receipt_record
+                SET status='confirmed', as_ids_json=?, io_ids_json=?, no_info_as_id=?, message=?
+                WHERE id=? AND status='pending'
+                """,
+                (
+                    json.dumps(result.get("asIds") or [], ensure_ascii=False),
+                    json.dumps(result.get("ioIds") or [], ensure_ascii=False),
+                    result.get("noInfoAsId") or 0,
+                    result.get("message") or "",
+                    receipt_id,
+                ),
+            )
+            if cur.rowcount != 1:
+                raise ValueError(f"待确认收货记录不存在（{receipt_id}）")
+            return self._link_receipt_video(receipt_id)
+
+    def discard_pending_receipt(self, receipt_id: int):
+        with self._lock, self.db:
+            self.db.execute("DELETE FROM receipt_record WHERE id=? AND status='pending'", (receipt_id,))
+
+    def _link_receipt_video(self, receipt_id: int) -> bool:
+        receipt = self.db.execute(
+            "SELECT video_id, tracking_no, owner_co_id FROM receipt_record WHERE id=?",
+            (receipt_id,),
+        ).fetchone()
+        if receipt["video_id"] is None:
+            return True
+        linked = self.db.execute(
+            """
+            UPDATE video_clip SET receipt_id=?
+            WHERE id=? AND tracking_no=? AND owner_co_id=?
+              AND status IN ('recording', 'saved') AND (receipt_id IS NULL OR receipt_id=?)
+            """,
+            (receipt_id, receipt["video_id"], receipt["tracking_no"], receipt["owner_co_id"], receipt_id),
+        ).rowcount
+        if linked == 1:
+            return True
+        self.db.execute("UPDATE receipt_record SET video_id=NULL WHERE id=?", (receipt_id,))
+        return False
+
+    @staticmethod
+    def _receipt_query(keyword: str, date_from: str, date_to: str) -> tuple[str, list]:
+        where = ["status='confirmed'"]
         params = []
         if keyword:
             like = f"%{keyword.strip()}%"
@@ -227,22 +281,32 @@ class Store:
         if date_to:
             where.append("created_at <= ?")
             params.append(date_to.strip() + " 23:59:59")
-        sql = "SELECT * FROM receipt_record"
-        if where:
-            sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY id DESC LIMIT ?"
+        sql = "SELECT * FROM receipt_record WHERE " + " AND ".join(where) + " ORDER BY id DESC"
+        return sql, params
+
+    @staticmethod
+    def _receipt_row(row: sqlite3.Row) -> dict:
+        receipt = dict(row)
+        receipt.pop("status")
+        receipt["as_ids"] = json.loads(receipt.pop("as_ids_json") or "[]")
+        receipt["io_ids"] = json.loads(receipt.pop("io_ids_json") or "[]")
+        receipt["items"] = json.loads(receipt.pop("items_json") or "[]")
+        receipt["is_info_order"] = bool(receipt["is_info_order"])
+        return receipt
+
+    def list_receipts(self, keyword: str = "", date_from: str = "", date_to: str = "", limit: int = 200) -> list[dict]:
+        sql, params = self._receipt_query(keyword, date_from, date_to)
         params.append(min(1000, max(1, int(limit))))
         with self._lock:
-            rows = self.db.execute(sql, params).fetchall()
-        out = []
-        for r in rows:
-            d = dict(r)
-            d["as_ids"] = json.loads(d.pop("as_ids_json", "[]") or "[]")
-            d["io_ids"] = json.loads(d.pop("io_ids_json", "[]") or "[]")
-            d["items"] = json.loads(d.pop("items_json", "[]") or "[]")
-            d["is_info_order"] = bool(d["is_info_order"])
-            out.append(d)
-        return out
+            rows = self.db.execute(sql + " LIMIT ?", params).fetchall()
+        return [self._receipt_row(row) for row in rows]
+
+    def iter_receipts(self, keyword: str = "", date_from: str = "", date_to: str = "") -> Iterator[dict]:
+        sql, params = self._receipt_query(keyword, date_from, date_to)
+        with closing(sqlite3.connect(self._db_path)) as db:
+            db.row_factory = sqlite3.Row
+            for row in db.execute(sql, params):
+                yield self._receipt_row(row)
 
     def today_stats(self) -> dict:
         today = time.strftime("%Y-%m-%d")
@@ -255,7 +319,7 @@ class Store:
                        COALESCE(SUM(CASE WHEN is_info_order=1 THEN 1 ELSE 0 END), 0) AS matched_cnt,
                        COALESCE(SUM(CASE WHEN is_info_order=0 THEN 1 ELSE 0 END), 0) AS noinfo_cnt
                 FROM receipt_record
-                WHERE created_at >= ?
+                WHERE status='confirmed' AND created_at >= ?
                 """,
                 (today + " 00:00:00",),
             ).fetchone()
@@ -277,12 +341,16 @@ class Store:
 
     def update_video(self, video_id: int, size_bytes: int | None = None, duration_sec: float | None = None,
                      status: str | None = None, sku_summary: str | None = None, receipt_id: int | None = None,
-                     rel_path: str | None = None, mime_type: str | None = None):
+                     rel_path: str | None = None, mime_type: str | None = None,
+                     recorded_size_bytes: int | None = None):
         sets = []
         params = []
         if size_bytes is not None:
             sets.append("size_bytes=?")
             params.append(int(size_bytes))
+        if recorded_size_bytes is not None:
+            sets.append("recorded_size_bytes=?")
+            params.append(int(recorded_size_bytes))
         if duration_sec is not None:
             sets.append("duration_sec=?")
             params.append(round(float(duration_sec), 1))
@@ -338,6 +406,7 @@ class Store:
             if not row:
                 return None
             self.db.execute("UPDATE receipt_record SET video_id=NULL WHERE video_id=?", (int(video_id),))
+            self.db.execute("UPDATE photo_snap SET video_id=NULL WHERE video_id=?", (int(video_id),))
             self.db.execute("DELETE FROM video_clip WHERE id=?", (int(video_id),))
             self.db.commit()
             return dict(row)
@@ -351,6 +420,11 @@ class Store:
             )
             self.db.commit()
             return cur.lastrowid
+
+    def get_photo(self, photo_id: int):
+        with self._lock:
+            row = self.db.execute("SELECT * FROM photo_snap WHERE id=?", (photo_id,)).fetchone()
+            return dict(row) if row else None
 
     def list_photos(self, tracking_no: str = "", limit: int = 100) -> list[dict]:
         with self._lock:

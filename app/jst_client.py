@@ -66,6 +66,10 @@ class ApiError(Exception):
     pass
 
 
+class ApiResultUnknown(ApiError):
+    """A request did not produce a response that establishes its outcome."""
+
+
 def _s(v) -> str:
     return "" if v is None else str(v).strip()
 
@@ -232,9 +236,9 @@ class JstAfterSaleClient:
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
                 raise SessionExpired(f"聚水潭拒绝访问（HTTP {e.code}），请重新登录")
-            raise ApiError(f"聚水潭接口请求失败（HTTP {e.code}）")
+            raise ApiResultUnknown(f"聚水潭接口请求失败（HTTP {e.code}）") from e
         except Exception as e:
-            raise ApiError(f"网络请求失败：{e}")
+            raise ApiResultUnknown(f"网络请求失败：{e}") from e
 
         if binary:
             return raw, meta
@@ -425,7 +429,9 @@ class JstAfterSaleClient:
         except Exception:
             if "login" in text.lower() or "登录" in text:
                 raise SessionExpired("聚水潭登录态已失效，请重新登录")
-            raise ApiError("聚水潭返回内容无法解析")
+            raise ApiResultUnknown("聚水潭返回内容无法解析")
+        if not isinstance(j, dict) or j.get("code") is None:
+            raise ApiResultUnknown("聚水潭未返回接口结果")
         code = j.get("code")
         msg = _s(j.get("msg"))
         if code in (-1, 401, 10001) and ("登录" in msg or "未登录" in msg or "token" in msg.lower() or "session" in msg.lower()):
@@ -804,7 +810,9 @@ class JstAfterSaleClient:
             payload,
             owner_co_id=owner_id,
         )
-        res = j.get("data") or {}
-        if not res.get("success", False):
+        res = j.get("data")
+        if not isinstance(res, dict) or res.get("success") not in (True, False):
+            raise ApiResultUnknown("聚水潭未返回入库结果")
+        if not res["success"]:
             raise ApiError(_s(res.get("message")) or "聚水潭入库保存未成功")
         return res

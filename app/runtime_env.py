@@ -135,10 +135,6 @@ def transcode_webm_to_mp4(src_path: str) -> str | None:
                            timeout=180, creationflags=creationflags)
         if r.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 1024:
             os.replace(tmp_path, dst_path)
-            try:
-                os.remove(src_path)
-            except OSError:
-                pass
             return dst_path
     except Exception:
         pass

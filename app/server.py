@@ -8,6 +8,7 @@ import base64
 import csv
 import io
 import json
+import math
 import mimetypes
 import os
 import re
@@ -15,10 +16,13 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
 import webbrowser
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -29,6 +33,7 @@ if HERE not in sys.path:
 import runtime_env  # noqa: E402
 from jst_client import (  # noqa: E402
     ApiError,
+    ApiResultUnknown,
     CaptchaError,
     JstAfterSaleClient,
     LoginError,
@@ -54,6 +59,54 @@ def _safe_filename(text: str, fallback: str = "manual") -> str:
     cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", (text or "").strip())
     cleaned = cleaned.strip("._")[:80]
     return cleaned or fallback
+
+
+def _media_path(rel_path: str) -> Path:
+    root = Path(VIDEO_DIR).resolve()
+    full = (root / rel_path).resolve()
+    if root not in full.parents:
+        raise ValueError("非法举证文件路径")
+    return full
+
+
+def _create_media_file(tracking_no: str, extension: str, raw: bytes = b"") -> tuple[str, Path]:
+    timestamp = time.localtime()
+    folder = Path(time.strftime("%Y-%m-%d", timestamp))
+    if extension == ".png":
+        folder = folder / "photos"
+    stamp = time.strftime("%Y%m%d_%H%M%S", timestamp)
+    safe_tracking = _safe_filename(tracking_no, "snap" if extension == ".png" else "manual")
+    rel_path = (folder / f"{stamp}_{safe_tracking}_{uuid.uuid4().hex}{extension}").as_posix()
+    full = _media_path(rel_path)
+    full.parent.mkdir(parents=True, exist_ok=True)
+    media = full.open("xb")
+    try:
+        with media:
+            media.write(raw)
+    except OSError:
+        full.unlink(missing_ok=True)
+        raise
+    return rel_path, full
+
+
+def _transcode_video(video_id: int, full: Path, rel_path: str):
+    converted = runtime_env.transcode_webm_to_mp4(str(full))
+    if not converted:
+        return
+    output = Path(converted)
+    with VIDEO_WRITE_LOCK:
+        clip = STORE.get_video(video_id)
+        if not clip or clip["rel_path"] != rel_path:
+            output.unlink(missing_ok=True)
+            return
+        STORE.update_video(
+            video_id, size_bytes=output.stat().st_size,
+            rel_path=Path(rel_path).with_suffix(".mp4").as_posix(), mime_type="video/mp4",
+        )
+        try:
+            full.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _disk_free_gb(path: str) -> float:
@@ -136,6 +189,48 @@ class Handler(BaseHTTPRequestHandler):
     def _query(self) -> dict:
         parsed = urllib.parse.urlparse(self.path)
         return {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+
+    def _export_receipts(self, query: dict):
+        rows = STORE.iter_receipts(
+            keyword=query.get("keyword", ""),
+            date_from=query.get("from", ""),
+            date_to=query.get("to", ""),
+        )
+        with tempfile.TemporaryFile() as data:
+            with io.TextIOWrapper(data, encoding="utf-8-sig", newline="") as table, closing(rows):
+                writer = csv.writer(table)
+                writer.writerow([
+                    "收货时间", "操作员", "收货商家", "商家ID", "快递单号",
+                    "单据类型", "原订单号(oId)", "线上单号(soId)", "售后类型", "快递公司",
+                    "SKU编码", "商品名称", "规格", "正品数", "次品数", "入库总数",
+                    "售后单号", "入库单号", "问题类型", "备注", "关联录像ID",
+                ])
+                for receipt in rows:
+                    as_ids = ",".join(str(x) for x in receipt["as_ids"])
+                    io_ids = ",".join(str(x) for x in receipt["io_ids"])
+                    for item in receipt["items"] or [{}]:
+                        good = int(item.get("goodQty") or 0)
+                        defective = int(item.get("defectiveQty") or 0)
+                        writer.writerow([
+                            receipt["created_at"], receipt["operator"], receipt["owner_name"],
+                            receipt["owner_co_id"], receipt["tracking_no"],
+                            "有信息件" if receipt["is_info_order"] else "无信息件",
+                            receipt["order_oid"] or "", receipt["order_soid"], receipt["order_type"], receipt["lc_name"],
+                            item.get("skuId", ""), item.get("name", ""), item.get("propertiesValue") or "",
+                            good, defective, good + defective, as_ids, io_ids, receipt["question_type"],
+                            receipt["remark"], receipt["video_id"] or "",
+                        ])
+                table.flush()
+                size = data.tell()
+                data.seek(0)
+                fname = f"aftersale_receipts_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Length", str(size))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.end_headers()
+                shutil.copyfileobj(data, self.wfile)
 
     # ================================================================ 静态文件
     def _serve_static(self, rel_path: str):
@@ -269,43 +364,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/receipts/export":
-                rows = STORE.list_receipts(
-                    keyword=q.get("keyword", ""),
-                    date_from=q.get("from", ""),
-                    date_to=q.get("to", ""),
-                    limit=1000,
-                )
-                buf = io.StringIO()
-                writer = csv.writer(buf)
-                writer.writerow([
-                    "收货时间", "操作员", "收货商家", "商家ID", "快递单号",
-                    "单据类型", "原订单号(oId)", "线上单号(soId)", "售后类型", "快递公司",
-                    "SKU编码", "商品名称", "规格", "正品数", "次品数", "入库总数",
-                    "售后单号", "入库单号", "问题类型", "备注", "关联录像ID",
-                ])
-                for r in rows:
-                    as_str = ",".join(str(x) for x in r.get("as_ids") or [])
-                    io_str = ",".join(str(x) for x in r.get("io_ids") or [])
-                    items = r.get("items") or [{}]
-                    for it in items:
-                        g = int(it.get("goodQty") or 0)
-                        d = int(it.get("defectiveQty") or 0)
-                        writer.writerow([
-                            r["created_at"], r["operator"], r["owner_name"], r["owner_co_id"], r["tracking_no"],
-                            "有信息件" if r["is_info_order"] else "无信息件",
-                            r["order_oid"] or "", r["order_soid"], r["order_type"], r["lc_name"],
-                            it.get("skuId", ""), it.get("name", ""), it.get("propertiesValue") or "",
-                            g, d, g + d, as_str, io_str, r["question_type"], r["remark"],
-                            r["video_id"] or "",
-                        ])
-                data = ("\ufeff" + buf.getvalue()).encode("utf-8")
-                fname = f"aftersale_receipts_{time.strftime('%Y%m%d_%H%M%S')}.csv"
-                self._send_bytes(
-                    200,
-                    data,
-                    "text/csv; charset=utf-8",
-                    {"Content-Disposition": f'attachment; filename="{fname}"'},
-                )
+                self._export_receipts(q)
                 return
 
             if path == "/api/video/settings":
@@ -336,7 +395,7 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/photos/file":
                 pid = int(q.get("id") or 0)
-                row = STORE.db.execute("SELECT * FROM photo_snap WHERE id=?", (pid,)).fetchone()
+                row = STORE.get_photo(pid)
                 if not row:
                     self._send_bytes(404, b"Photo not found", "text/plain; charset=utf-8")
                     return
@@ -369,22 +428,34 @@ class Handler(BaseHTTPRequestHandler):
         try:
             # 流式上传录像分片（二进制）
             if path == "/api/video/chunk":
-                vid = int(q.get("id") or 0)
-                clip = STORE.get_video(vid)
-                if not clip:
-                    self._err("录像记录不存在")
-                    return
                 chunk = self._read_body()
-                full = os.path.abspath(os.path.join(VIDEO_DIR, clip["rel_path"]))
-                if not full.startswith(os.path.abspath(VIDEO_DIR)):
-                    self._err("非法路径")
+                if not chunk or len(chunk) != int(self.headers.get("Content-Length") or 0):
+                    self._err("录像分片为空或未完整收到", 400)
                     return
+                vid = int(q.get("id") or 0)
+                offset = int(q.get("offset", "-1"))
                 with VIDEO_WRITE_LOCK:
-                    os.makedirs(os.path.dirname(full), exist_ok=True)
-                    with open(full, "ab") as f:
-                        f.write(chunk)
-                    size = os.path.getsize(full)
-                STORE.update_video(vid, size_bytes=size)
+                    clip = STORE.get_video(vid)
+                    if not clip:
+                        self._err("录像记录不存在", 404)
+                        return
+                    if clip["status"] != "recording":
+                        self._err("录像已经结束", 409)
+                        return
+                    full = _media_path(clip["rel_path"])
+                    if not full.is_file() or offset != clip["size_bytes"] or offset != full.stat().st_size:
+                        self._err("录像分片位置不一致", 409)
+                        return
+                    try:
+                        with full.open("ab") as media:
+                            media.write(chunk)
+                    except OSError:
+                        size = full.stat().st_size if full.is_file() else 0
+                        STORE.update_video(vid, size_bytes=size, status="interrupted", recorded_size_bytes=size)
+                        self._err("录像分片写入失败", 500)
+                        return
+                    size = full.stat().st_size
+                    STORE.update_video(vid, size_bytes=size)
                 self._ok(id=vid, size_bytes=size)
                 return
 
@@ -561,18 +632,12 @@ class Handler(BaseHTTPRequestHandler):
                 question_type = (body.get("question_type") or "").strip() or None
                 remark = body.get("remark")
                 allow_repeat = bool(body.get("allow_repeat", False))
-                video_id = body.get("video_id")
-
-                res = CLIENT.save_goods(
-                    owner_co_id=owner_id,
-                    tracking_no=tracking_no,
-                    items=items,
-                    is_info_order=is_info_order,
-                    order_meta=order_meta,
-                    question_type=question_type,
-                    remark=remark,
-                    allow_repeat=allow_repeat,
-                )
+                try:
+                    video_id = int(str(body.get("video_id") or ""))
+                except ValueError:
+                    video_id = None
+                if video_id is not None and not 0 < video_id <= 2**63 - 1:
+                    video_id = None
 
                 total_good = sum(max(0, int(it.get("goodQty") or 0)) for it in items)
                 total_defective = sum(max(0, int(it.get("defectiveQty") or 0)) for it in items)
@@ -590,17 +655,53 @@ class Handler(BaseHTTPRequestHandler):
                         "lc_name": order_meta.get("lcName") or "",
                         "question_type": question_type or "",
                         "remark": remark or "",
-                        "as_ids": res.get("asIds") or [],
-                        "io_ids": res.get("ioIds") or [],
-                        "no_info_as_id": res.get("noInfoAsId") or 0,
-                        "message": res.get("message") or "",
                         "total_good": total_good,
                         "total_defective": total_defective,
                         "video_id": video_id,
                         "items": items,
-                    }
+                    },
+                    pending=True,
                 )
-                self._ok(result=res, receipt_id=receipt_id, stats=STORE.today_stats())
+
+                try:
+                    res = CLIENT.save_goods(
+                        owner_co_id=owner_id,
+                        tracking_no=tracking_no,
+                        items=items,
+                        is_info_order=is_info_order,
+                        order_meta=order_meta,
+                        question_type=question_type,
+                        remark=remark,
+                        allow_repeat=allow_repeat,
+                    )
+                except Exception as exc:
+                    if isinstance(exc, (SessionExpired, LoginError, ApiError)) and not isinstance(exc, ApiResultUnknown):
+                        try:
+                            STORE.discard_pending_receipt(receipt_id)
+                        except Exception:
+                            pass  # Preserve the upstream rejection if local cleanup fails.
+                        raise
+                    self._err(
+                        f"本次入库结果未能确认（本地编号 {receipt_id}），请先到聚水潭核对，勿直接重试",
+                        outcome_unknown=True,
+                        receipt_id=receipt_id,
+                    )
+                    return
+
+                warnings = []
+                try:
+                    if not STORE.confirm_receipt(receipt_id, res):
+                        warnings.append("本地收货记录已保存，相关录像无法关联")
+                except Exception:
+                    warnings.append(f"聚水潭已确认入库，本地记录待核对（编号 {receipt_id}），请勿重复提交")
+
+                stats = None
+                try:
+                    stats = STORE.today_stats()
+                except Exception:
+                    warnings.append("暂时无法读取本地收货统计")
+
+                self._ok(result=res, receipt_id=receipt_id, stats=stats, warning="；".join(warnings))
                 return
 
             if path == "/api/video/settings":
@@ -615,68 +716,86 @@ class Handler(BaseHTTPRequestHandler):
                 order_soid = (body.get("order_soid") or "").strip()
                 mime_type = (body.get("mime_type") or "video/webm").strip()
                 ext = ".mp4" if "mp4" in mime_type.lower() else ".webm"
-                day_dir = time.strftime("%Y-%m-%d")
-                stamp = time.strftime("%Y%m%d_%H%M%S")
-                safe_tk = _safe_filename(tracking_no, "manual")
-                rel_path = os.path.join(day_dir, f"{stamp}_{safe_tk}{ext}").replace("\\", "/")
-                full = os.path.join(VIDEO_DIR, day_dir, f"{stamp}_{safe_tk}{ext}")
-                os.makedirs(os.path.dirname(full), exist_ok=True)
-                with open(full, "wb") as f:
-                    pass
-                vid = STORE.create_video(tracking_no, owner_co_id, owner_name, order_soid, rel_path, mime_type)
+                rel_path, full = _create_media_file(tracking_no, ext)
+                try:
+                    vid = STORE.create_video(tracking_no, owner_co_id, owner_name, order_soid, rel_path, mime_type)
+                except Exception:
+                    full.unlink(missing_ok=True)
+                    raise
                 self._ok(id=vid, rel_path=rel_path, disk_free_gb=_disk_free_gb(VIDEO_DIR))
                 return
 
             if path == "/api/video/finish":
                 vid = int(body.get("id") or 0)
-                clip = STORE.get_video(vid)
-                if not clip:
-                    self._err("录像记录不存在")
+                expected_size = body.get("expected_size_bytes")
+                duration = float(body.get("duration_sec") or 0)
+                if type(expected_size) is not int or expected_size < 0 or not math.isfinite(duration) or duration < 0:
+                    self._err("录像结束参数无效", 400)
                     return
-                full = os.path.abspath(os.path.join(VIDEO_DIR, clip["rel_path"]))
-                size = os.path.getsize(full) if os.path.isfile(full) else 0
-                STORE.update_video(
-                    vid,
-                    size_bytes=size,
-                    duration_sec=float(body.get("duration_sec") or 0),
-                    status="saved",
-                    sku_summary=body.get("sku_summary"),
-                    receipt_id=body.get("receipt_id"),
+                convert = False
+                with VIDEO_WRITE_LOCK:
+                    clip = STORE.get_video(vid)
+                    if not clip:
+                        self._err("录像记录不存在", 404)
+                        return
+                    full = _media_path(clip["rel_path"])
+                    status = clip["status"]
+                    size = full.stat().st_size if full.is_file() else 0
+                    recorded_size = clip["recorded_size_bytes"]
+                    if status == "recording":
+                        complete = size > 0 and size == expected_size == clip["size_bytes"] and not body.get("interrupted")
+                        status = "saved" if complete else "interrupted"
+                        recorded_size = size
+                        STORE.update_video(
+                            vid, size_bytes=size, duration_sec=duration, status=status,
+                            sku_summary=body.get("sku_summary"), recorded_size_bytes=recorded_size,
+                        )
+                        convert = complete and full.suffix.lower() == ".webm"
+                    elif status == "saved" and (
+                        not size or size != clip["size_bytes"] or recorded_size != expected_size
+                    ):
+                        self._err("录像已结束，录像文件大小无法确认", 409)
+                        return
+                # 仅对完整落盘的录像转码，原件保留至新路径写入数据库。
+                if convert and runtime_env.find_ffmpeg():
+                    threading.Thread(target=_transcode_video, args=(vid, full, clip["rel_path"]), daemon=True).start()
+                self._ok(
+                    id=vid, status=status, size_bytes=size, recorded_size_bytes=recorded_size,
+                    rel_path=clip["rel_path"], receipt_id=clip["receipt_id"],
                 )
-                # 若本机存在 FFmpeg 组件，后台自动转码为通用 MP4（微信/钉钉/聚水潭售后举证直接可播）
-                if full.lower().endswith(".webm") and runtime_env.find_ffmpeg():
-                    def _bg_mp4(video_id=vid, src=full, old_rel=clip["rel_path"]):
-                        mp4_path = runtime_env.transcode_webm_to_mp4(src)
-                        if mp4_path and os.path.isfile(mp4_path):
-                            new_rel = old_rel[:-5] + ".mp4"
-                            STORE.update_video(
-                                video_id,
-                                size_bytes=os.path.getsize(mp4_path),
-                                rel_path=new_rel,
-                                mime_type="video/mp4",
-                            )
-                    threading.Thread(target=_bg_mp4, daemon=True).start()
-                self._ok(id=vid, size_bytes=size, rel_path=clip["rel_path"])
                 return
 
             if path == "/api/photo/save":
                 data_url = body.get("image_data") or ""
                 if "," in data_url:
                     data_url = data_url.split(",", 1)[1]
-                raw = base64.b64decode(data_url)
+                try:
+                    raw = base64.b64decode(data_url, validate=True)
+                except ValueError:
+                    raw = b""
+                if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                    self._err("无效的拍照数据", 400)
+                    return
                 tracking_no = (body.get("tracking_no") or "").strip()
                 owner_name = (body.get("owner_name") or "").strip()
-                video_id = body.get("video_id")
-                day_dir = time.strftime("%Y-%m-%d")
-                stamp = time.strftime("%Y%m%d_%H%M%S")
-                safe_tk = _safe_filename(tracking_no, "snap")
-                rel_path = os.path.join(day_dir, "photos", f"{stamp}_{safe_tk}.png").replace("\\", "/")
-                full = os.path.join(VIDEO_DIR, day_dir, "photos", f"{stamp}_{safe_tk}.png")
-                os.makedirs(os.path.dirname(full), exist_ok=True)
-                with open(full, "wb") as f:
-                    f.write(raw)
-                pid = STORE.add_photo(tracking_no, owner_name, rel_path, len(raw), video_id)
-                self._ok(id=pid, rel_path=rel_path, size_bytes=len(raw))
+                video_id = int(body["video_id"]) if body.get("video_id") else None
+                owner_co_id = body.get("owner_co_id")
+                with VIDEO_WRITE_LOCK:
+                    clip = STORE.get_video(video_id) if video_id else None
+                    if (
+                        not clip
+                        or clip["tracking_no"] != tracking_no
+                        or clip["owner_name"] != owner_name
+                        or (owner_co_id is not None and clip["owner_co_id"] != owner_co_id)
+                    ):
+                        video_id = None
+                    rel_path, full = _create_media_file(tracking_no, ".png", raw)
+                    try:
+                        pid = STORE.add_photo(tracking_no, owner_name, rel_path, len(raw), video_id)
+                    except Exception:
+                        full.unlink(missing_ok=True)
+                        raise
+                self._ok(id=pid, rel_path=rel_path, size_bytes=len(raw), video_id=video_id)
                 return
 
             if path == "/api/cmdcodes":
@@ -720,16 +839,17 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         q = self._query()
         if parsed.path == "/api/videos":
-            vid = int(q.get("id") or 0)
-            deleted = STORE.delete_video(vid)
-            if deleted:
-                full = os.path.abspath(os.path.join(VIDEO_DIR, deleted["rel_path"]))
-                if full.startswith(os.path.abspath(VIDEO_DIR)) and os.path.isfile(full):
-                    try:
-                        os.remove(full)
-                    except OSError:
-                        pass
-            self._ok()
+            try:
+                vid = int(q.get("id") or 0)
+                with VIDEO_WRITE_LOCK:
+                    clip = STORE.get_video(vid)
+                    if clip:
+                        _media_path(clip["rel_path"]).unlink(missing_ok=True)
+                        STORE.delete_video(vid)
+            except (OSError, ValueError) as error:
+                self._err(f"录像删除失败：{error}", 500)
+                return
+            self._ok(id=vid)
             return
         if parsed.path == "/api/cmdcodes":
             cid = int(q.get("id") or 0)

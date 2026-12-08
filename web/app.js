@@ -12,6 +12,14 @@
     isInfoOrder: false,
     orderMeta: null,
     items: [], // [{kId, skuId, iId, name, propertiesValue, qty, goodQty, defectiveQty, oiId, asIId, supplierId, supplierName, skuCode, bins, ...}]
+    parcelVersion: 0,
+    parcelBusy: false,
+    lookupPending: false,
+    lookupOwnerCoId: null,
+    parcelVideoId: null,
+    saveOutcomeUnknown: false,
+    sessionVersion: 0,
+    ownerMetaVersion: 0,
     smsCid: "",
     pickerRows: [],
     pickerSelected: new Set(),
@@ -20,8 +28,16 @@
     commandCodes: [],
     cmdDraftItems: [],
   };
+  let recordingTail = Promise.resolve();
+
+  function queueRecording(work) {
+    const task = recordingTail.then(work);
+    recordingTail = task.catch(() => {});
+    return task;
+  }
 
   async function api(path, body = null, method = null) {
+    const sessionVersion = S.sessionVersion;
     const opts = { method: method || (body !== null ? "POST" : "GET"), headers: {} };
     if (body !== null) {
       opts.headers["Content-Type"] = "application/json";
@@ -30,7 +46,7 @@
     const resp = await fetch(path, opts);
     const data = await resp.json();
     if (data.session_expired) {
-      showLogin(data.msg || "登录态已失效，请重新登录");
+      if (sessionVersion === S.sessionVersion) showLogin(data.msg || "登录态已失效，请重新登录");
       throw new Error(data.msg || "登录态已失效");
     }
     return data;
@@ -58,27 +74,45 @@
   }
 
   // ==================== 登录 / 退出 ====================
-  function showLogin(tip = "") {
+  function showLogin(tip = "", stopCamera = true) {
+    const wasSignedIn = Boolean(S.user);
+    S.sessionVersion++;
     S.user = null;
+    S.ownerCoId = 0;
+    S.ownerName = "";
+    clearCurrentParcel(false, true);
     $("app-shell").hidden = true;
     $("login-view").hidden = false;
     CamHub.showDock(false);
     setLoginTip(tip);
+    if (wasSignedIn && stopCamera) {
+      queueRecording(async () => {
+        try {
+          await CamHub.stopCameraOnly();
+        } catch (err) {
+          if (!S.user) setLoginTip(`${tip} ｜ 录像收尾失败：${err.message}`);
+        } finally {
+          clearParcelOverlay();
+        }
+      });
+    }
   }
 
   async function enterApp(user) {
+    const sessionVersion = ++S.sessionVersion;
     S.user = user;
     $("login-view").hidden = true;
     $("app-shell").hidden = false;
     $("who-chip").textContent = `${user.uname || user.uid} · ${user.coname || user.coid}`;
+    setScanMode("tracking");
     await loadVideoSettings();
     await loadPartners();
     await loadCommandCodes();
     await refreshTodayStats();
+    if (sessionVersion !== S.sessionVersion) return;
     if (CamHub.state.settings.show_preview) {
       CamHub.showDock(true);
     }
-    setScanMode("tracking");
   }
 
   async function initAuth() {
@@ -260,7 +294,11 @@
 
   // ==================== 商家 / 货主加载 ====================
   async function loadPartners() {
+    if (S.parcelBusy) return;
+    const parcelVersion = S.parcelVersion;
+    const sessionVersion = S.sessionVersion;
     const res = await api("/api/partners");
+    if (S.parcelBusy || parcelVersion !== S.parcelVersion || sessionVersion !== S.sessionVersion) return;
     if (!res.ok) {
       flash(res.msg || "加载收货商家失败", "err");
       return;
@@ -271,7 +309,7 @@
       .map((p) => `<option value="${p.coId}">${esc(p.coName)} (${p.coId === 2147483647 ? "全部" : p.coId})</option>`)
       .join("");
 
-    const preferred = res.default_owner || String(S.user?.coid || "");
+    const preferred = S.ownerCoId || res.default_owner || String(S.user?.coid || "");
     if (S.partners.some((p) => String(p.coId) === String(preferred))) {
       sel.value = String(preferred);
     } else if (S.partners.length > 1) {
@@ -281,24 +319,65 @@
     await onOwnerChanged();
   }
 
-  async function onOwnerChanged() {
+  async function onOwnerChanged({ fromLookup = false } = {}) {
     const sel = $("owner-select");
-    S.ownerCoId = Number(sel.value) || 0;
+    if (S.parcelBusy) {
+      sel.value = String(S.ownerCoId);
+      return;
+    }
+    const ownerCoId = Number(sel.value) || 0;
+    const ownerChanged = ownerCoId !== S.ownerCoId;
+    const keepNoInfo = S.trackingNo && !S.isInfoOrder && !S.items.length &&
+      (S.ownerCoId === 2147483647 || (!S.parcelVideoId && !CamHub.activeVideoId(currentVideoMeta())));
+    const finishPrevious = !fromLookup && ownerChanged && (S.lookupPending || S.trackingNo);
+    S.ownerCoId = ownerCoId;
     const found = S.partners.find((p) => p.coId === S.ownerCoId);
     S.ownerName = found ? found.coName : String(S.ownerCoId);
-    CamHub.setOverlay({ owner: S.ownerName });
+    let evidenceTask;
+    if (finishPrevious && !keepNoInfo) {
+      clearCurrentParcel(true, true);
+      setScanMode("tracking");
+      const version = S.parcelVersion;
+      flash("收货商家已变更，请重新扫描快递单号", "warn");
+      evidenceTask = finishPreviousRecording(version).then((warning) => {
+        if (warning && version === S.parcelVersion) flash(`收货商家已变更，请重新扫描快递单号 ｜ ${warning}`, "warn");
+      });
+    } else if (finishPrevious && keepNoInfo) {
+      invalidateParcelWork();
+      S.parcelVideoId = null;
+      const version = S.parcelVersion;
+      setLookupPending(true);
+      evidenceTask = (async () => {
+        try {
+          const previousWarning = await finishPreviousRecording(version);
+          if (version !== S.parcelVersion) return;
+          const warning = await startParcelEvidence(version, "无信息件");
+          if (version !== S.parcelVersion) return;
+          const warnings = [previousWarning, warning].filter(Boolean);
+          if (warnings.length) flash(warnings.join(" ｜ "), "warn");
+        } finally {
+          if (version === S.parcelVersion) setLookupPending(false);
+        }
+      })();
+    } else if (!fromLookup && !CamHub.isRecording()) {
+      CamHub.setOverlay({ owner: S.ownerName });
+    }
 
+    const metaVersion = ++S.ownerMetaVersion;
+    const sessionVersion = S.sessionVersion;
+    const qSel = $("question-select");
+    if (ownerChanged) qSel.innerHTML = `<option value="">默认（不指定）</option>`;
     try {
-      const meta = await api(`/api/owner/meta?owner_co_id=${S.ownerCoId}`);
-      if (meta.ok) {
-        const qSel = $("question-select");
-        const curQ = qSel.value;
+      const meta = await api(`/api/owner/meta?owner_co_id=${ownerCoId}`);
+      if (meta.ok && metaVersion === S.ownerMetaVersion && sessionVersion === S.sessionVersion) {
+        const currentQuestion = qSel.value;
         qSel.innerHTML =
           `<option value="">默认（不指定）</option>` +
           (meta.questions || []).map((q) => `<option value="${esc(q)}">${esc(q)}</option>`).join("");
-        if (curQ) qSel.value = curQ;
+        if (currentQuestion) qSel.value = currentQuestion;
       }
     } catch {}
+    await evidenceTask;
   }
 
   // ==================== 扫码核心逻辑 ====================
@@ -319,74 +398,171 @@
     inp.select();
   }
 
-  function clearCurrentParcel(keepFlash = false) {
+  function updateParcelControls() {
+    $("btn-save-goods").disabled = S.parcelBusy || S.lookupPending || S.saveOutcomeUnknown;
+    for (const id of ["owner-select", "btn-refresh-partners", "btn-reset-current", "btn-reset-bottom", "btn-logout"]) {
+      $(id).disabled = S.parcelBusy;
+    }
+  }
+
+  function setLookupPending(pending) {
+    S.lookupPending = pending;
+    if (!pending) S.lookupOwnerCoId = null;
+    updateParcelControls();
+  }
+
+  function setParcelBusy(busy) {
+    S.parcelBusy = busy;
+    updateParcelControls();
+  }
+
+  function invalidateParcelWork() {
+    S.parcelVersion++;
+    const picker = $("sku-modal");
+    if (picker.open && S.pickerTarget === "receive") picker.close();
+  }
+
+  function clearParcelOverlay() {
+    CamHub.setOverlay({ tracking: "", owner: S.ownerName, orderInfo: "", skuInfo: "" });
+  }
+
+  function clearCurrentParcel(keepFlash = false, keepOverlay = false) {
+    invalidateParcelWork();
+    S.saveOutcomeUnknown = false;
+    setLookupPending(false);
     S.trackingNo = "";
     S.isInfoOrder = false;
     S.orderMeta = null;
     S.items = [];
+    S.parcelVideoId = null;
     $("cur-tracking-pill").textContent = "当前单号：—";
     $("order-banner").hidden = true;
     $("remark-input").value = "";
     $("question-select").value = "";
     $("chk-allow-repeat").checked = false;
     $("scan-input").value = "";
-    CamHub.setOverlay({ tracking: "", orderInfo: "", skuInfo: "" });
+    if (!keepOverlay) clearParcelOverlay();
     renderItems();
     if (!keepFlash) flash("");
   }
 
+  function finishPreviousRecording(version) {
+    return queueRecording(async () => {
+      try {
+        await CamHub.stopRecording({ reason: "switch" });
+        return "";
+      } catch (err) {
+        return `上一段录像收尾失败：${err.message}`;
+      } finally {
+        if (version === S.parcelVersion) clearParcelOverlay();
+      }
+    });
+  }
+
+  function currentVideoMeta() {
+    return {
+      tracking_no: S.trackingNo,
+      owner_co_id: S.ownerCoId,
+      owner_name: S.ownerName,
+      order_soid: S.orderMeta?.soId || "",
+    };
+  }
+
+  async function stopCurrentRecording() {
+    const version = S.parcelVersion;
+    const parcelVideo = S.trackingNo ? CamHub.activeVideoId(currentVideoMeta()) : null;
+    const stopped = await CamHub.stopRecording(parcelVideo ? { video_id: parcelVideo, sku_summary: buildSkuSummary() } : {});
+    if (stopped && stopped === parcelVideo && version === S.parcelVersion) S.parcelVideoId = stopped;
+    return stopped;
+  }
+
+  async function reconnectCamera() {
+    if (S.parcelBusy || S.lookupPending) return false;
+    setParcelBusy(true);
+    try {
+      await queueRecording(async () => {
+        await stopCurrentRecording();
+        await CamHub.startCamera();
+      });
+      return true;
+    } finally {
+      setParcelBusy(false);
+    }
+  }
+
+  function startParcelEvidence(version, orderInfo) {
+    return queueRecording(async () => {
+      if (version !== S.parcelVersion) return "";
+      CamHub.setOverlay({ tracking: S.trackingNo, owner: S.ownerName, orderInfo, skuInfo: buildSkuSummary() });
+      if (!CamHub.state.settings.auto_record || !CamHub.isReady() || S.ownerCoId <= 0 || S.ownerCoId === 2147483647) return "";
+      try {
+        await CamHub.startRecording(currentVideoMeta());
+        return "";
+      } catch (err) {
+        return `自动录像启动失败：${err.message}`;
+      }
+    });
+  }
+
   async function resetCurrentParcel() {
+    if (S.parcelBusy) return;
     const oldTracking = S.trackingNo;
     const hadItems = S.items.length;
+    const hadPendingLookup = S.lookupPending;
+    const oldVideoMeta = oldTracking ? currentVideoMeta() : null;
     let canceledRec = false;
-    if (CamHub.isRecording()) {
-      canceledRec = await CamHub.cancelRecording();
+    let warning = "";
+    setParcelBusy(true);
+    clearCurrentParcel(true, true);
+    try {
+      await queueRecording(async () => {
+        const oldVideoId = oldVideoMeta && CamHub.activeVideoId(oldVideoMeta);
+        if (oldVideoId) {
+          canceledRec = await CamHub.cancelRecording({ video_id: oldVideoId });
+        } else if (hadPendingLookup) {
+          await CamHub.stopRecording({ reason: "switch" });
+        }
+        if (!CamHub.isRecording()) clearParcelOverlay();
+      });
+    } catch (err) {
+      warning = ` ｜ 清理未入库录像失败：${err.message}`;
+    } finally {
+      setParcelBusy(false);
     }
-    clearCurrentParcel(true);
     setScanMode("tracking");
     CamHub.beep("warn");
-    if (oldTracking || hadItems || canceledRec) {
+    if (oldTracking || hadItems || canceledRec || warning) {
       const recNote = canceledRec ? "，已停止并清理对应未入库录像" : "";
-      flash(
-        `↺ 已重置本单${oldTracking ? `（原单号 ${oldTracking}）` : ""}${recNote}，请重新扫描快递单号`,
-        "warn"
-      );
-    } else {
-      flash("已重置，请扫描快递单号", "ok");
-    }
+      flash(`↺ 已重置本单${oldTracking ? `（原单号 ${oldTracking}）` : ""}${recNote}，请重新扫描快递单号${warning}`, "warn");
+    } else flash("已重置，请扫描快递单号", "ok");
   }
 
   async function handleTrackingScan(code) {
     const trackingNo = code.trim();
-    if (!trackingNo) return;
-    flash(`正在查询快递单号 ${trackingNo}...`, "ok");
-
-    // 扫描新单号时，若开启自动录像且摄像头已就绪，自动切段并按新单号开始录像
-    CamHub.setOverlay({ tracking: trackingNo, owner: S.ownerName, orderInfo: "", skuInfo: "" });
-    if (CamHub.state.settings.auto_record && CamHub.isReady()) {
-      try {
-        await CamHub.startRecording({
-          tracking_no: trackingNo,
-          owner_co_id: S.ownerCoId,
-          owner_name: S.ownerName,
-        });
-      } catch (e) {
-        flash("自动录像启动失败：" + e.message, "warn");
-      }
+    if (!trackingNo || S.parcelBusy) return;
+    const ownerCoId = S.lookupOwnerCoId ?? S.ownerCoId;
+    clearCurrentParcel(true, true);
+    const version = S.parcelVersion;
+    setLookupPending(true);
+    S.lookupOwnerCoId = ownerCoId;
+    if (ownerCoId !== S.ownerCoId) {
+      $("owner-select").value = String(ownerCoId);
+      onOwnerChanged({ fromLookup: true });
     }
-
+    flash(`正在查询快递单号 ${trackingNo}...`, "ok");
+    const stoppedPrevious = finishPreviousRecording(version);
     try {
       const res = await api("/api/scan/tracking", {
-        owner_co_id: S.ownerCoId,
+        owner_co_id: ownerCoId,
         tracking_no: trackingNo,
       });
-      if (!res.ok) {
-        CamHub.beep("err");
-        return flash(res.msg || "查询失败", "err");
-      }
+      const previousWarning = await stoppedPrevious;
+      if (version !== S.parcelVersion) return;
+      if (!res.ok) throw new Error(res.msg || "查询失败");
 
-      S.trackingNo = trackingNo;
-      $("cur-tracking-pill").textContent = `当前单号：${trackingNo}`;
+      let orderInfo;
+      let message;
+      let kind;
 
       if (res.matched && res.list && res.list.length > 0) {
         const entry = res.list[0];
@@ -397,11 +573,13 @@
         // 跨商家匹配命中时，自动切换到命中的具体货主
         if (matchedOwnerId && matchedOwnerId !== S.ownerCoId) {
           const sel = $("owner-select");
-          if ([...sel.options].some((o) => Number(o.value) === matchedOwnerId)) {
-            sel.value = String(matchedOwnerId);
-            await onOwnerChanged();
+          if (![...sel.options].some((o) => Number(o.value) === matchedOwnerId)) {
+            throw new Error("匹配的货主不在当前商家列表中，请刷新商家后重新扫描");
           }
+          sel.value = String(matchedOwnerId);
+          onOwnerChanged({ fromLookup: true });
         }
+        if (S.ownerCoId <= 0 || S.ownerCoId === 2147483647) throw new Error("未能确定原单所属商家，请选择具体商家后重新扫描");
 
         S.isInfoOrder = true;
         S.orderMeta = {
@@ -440,14 +618,9 @@
           <span class="ob-item">买家：<b>${esc(ord.receiverName || ord.shopBuyerId || "—")}</b></span>
         `;
 
-        CamHub.setOverlay({
-          orderInfo: `原单:${ord.soId || ord.oId} (${af.type || "退货"})`,
-          skuInfo: buildSkuSummary(),
-        });
-        renderItems();
-        CamHub.beep("ok");
-        flash(`匹配成功！共 ${S.items.length} 个 SKU（可核对正/次品数量后按 Ctrl+Enter 直接入库）`, "ok");
-        setScanMode("sku");
+        orderInfo = `原单:${ord.soId || ord.oId} (${af.type || "退货"})`;
+        message = `匹配成功！共 ${S.items.length} 个 SKU（可核对正/次品数量后按 Ctrl+Enter 直接入库）`;
+        kind = "ok";
       } else {
         // 无信息件
         S.isInfoOrder = false;
@@ -462,113 +635,201 @@
           <span class="ob-item">快递单号：<b class="mono">${esc(trackingNo)}</b></span>
           <span class="ob-item">请直接在下方扫描商品条码 / SKU，或点「搜索选品 (F3)」批量选择多个 SKU 并设置正品/次品数</span>
         `;
-        CamHub.setOverlay({ orderInfo: "无信息件", skuInfo: "" });
-        renderItems();
-        CamHub.beep("warn");
-        flash(`单号 ${trackingNo} 为无信息件，请扫描商品条码/SKU 或点「搜索选品」添加商品`, "warn");
-        setScanMode("sku");
+        orderInfo = "无信息件";
+        message = `单号 ${trackingNo} 为无信息件，请扫描商品条码/SKU 或点「搜索选品」添加商品`;
+        kind = "warn";
       }
+      S.trackingNo = trackingNo;
+      $("cur-tracking-pill").textContent = `当前单号：${trackingNo}`;
+      renderItems();
+      const warning = await startParcelEvidence(version, orderInfo);
+      if (version !== S.parcelVersion) return;
+      CamHub.beep(kind);
+      const warnings = [previousWarning, warning].filter(Boolean);
+      flash([message, ...warnings].join(" ｜ "), warnings.length ? "warn" : kind);
+      setScanMode("sku");
     } catch (err) {
+      const warning = await stoppedPrevious;
+      if (version !== S.parcelVersion) return;
+      clearCurrentParcel(true);
+      setScanMode("tracking");
       CamHub.beep("err");
-      flash(err.message || "查询快递单号出错", "err");
+      flash([err.message || "查询快递单号出错", warning].filter(Boolean).join(" ｜ "), "err");
+    } finally {
+      if (version === S.parcelVersion) setLookupPending(false);
     }
   }
 
-  function itemMatchesBarcode(it, codeLower) {
-    if (String(it.skuId || "").trim().toLowerCase() === codeLower) return true;
-    const rawList = [];
-    if (it.skuCode) rawList.push(it.skuCode);
-    if (it.sku_code) rawList.push(it.sku_code);
-    if (it._sku_codes) rawList.push(it._sku_codes);
-    if (Array.isArray(it.skuCodes)) rawList.push(...it.skuCodes);
-    else if (it.skuCodes) rawList.push(it.skuCodes);
-    for (const v of rawList) {
-      const tokens = String(v || "").split(/[,，;；|\s]+/);
-      if (tokens.some((t) => t.trim().toLowerCase() === codeLower)) return true;
+  let receiptSkuAction = null;
+  let skuScanQueue = null;
+  let pickerSession = null;
+  const appliedAutoSaveCommands = new WeakMap();
+
+  function receiptSkuPending() {
+    return receiptSkuAction?.version === S.parcelVersion || skuScanQueue?.version === S.parcelVersion;
+  }
+
+  function receiptSkuAvailable() {
+    return !S.parcelBusy && !S.lookupPending && !S.saveOutcomeUnknown;
+  }
+
+  function warnReceiptSkuUnavailable() {
+    if (S.saveOutcomeUnknown) {
+      return flash("本次入库结果尚未确认，请先到聚水潭核对", "warn");
     }
+    flash("当前操作尚未完成，请稍后重试", "warn");
+  }
+
+  function canStartReceiptSkuAction(allowQueuedScans = false) {
+    const actionPending = receiptSkuAction?.version === S.parcelVersion;
+    const scansPending = skuScanQueue?.version === S.parcelVersion;
+    if (receiptSkuAvailable() && !actionPending && (allowQueuedScans || !scansPending)) return true;
+    warnReceiptSkuUnavailable();
     return false;
+  }
+
+  function startReceiptSkuAction() {
+    return (receiptSkuAction = { version: S.parcelVersion });
+  }
+
+  function receiptSkuActionCurrent(action) {
+    return receiptSkuAction === action && action.version === S.parcelVersion && receiptSkuAvailable();
+  }
+
+  function finishReceiptSkuAction(action) {
+    if (receiptSkuAction === action) receiptSkuAction = null;
+  }
+
+  function skuIdOf(item) {
+    return String(item.skuId ?? item.sku_id ?? "").trim();
+  }
+
+  function itemMatchesBarcode(it, codeLower) {
+    if (skuIdOf(it).toLowerCase() === codeLower) return true;
+    return [it.skuCode, it.sku_code, it._sku_codes, it.skuCodes].flat().some((value) =>
+      String(value ?? "").split(/[,，;；|\s]+/).some((token) => token.toLowerCase() === codeLower)
+    );
+  }
+
+  function uniqueSkuRows(rows) {
+    const byId = new Map();
+    for (const row of rows) {
+      const sid = skuIdOf(row);
+      if (sid && !byId.has(sid)) byId.set(sid, row);
+    }
+    return byId;
+  }
+
+  function asPickerRow(item) {
+    return {
+      sku_id: skuIdOf(item),
+      name: item.name,
+      properties_value: item.properties_value || item.propertiesValue,
+      sku_code: item.sku_code || item.skuCode,
+      _sku_codes: item._sku_codes || item.skuCodes,
+    };
+  }
+
+  function localBarcodeMatches(code) {
+    const key = code.toLowerCase();
+    return S.items.filter((item) => itemMatchesBarcode(item, key));
+  }
+
+  function barcodePickerRows(localMatches, result = {}) {
+    const rows = [...uniqueSkuRows([...(result.candidates || result.items || []), ...localMatches]).values()];
+    return rows.length > 1 || result.mode === "candidates" ? rows.map(asPickerRow) : [];
+  }
+
+  function showBarcodeChoices(action, code, candidates) {
+    finishReceiptSkuAction(action);
+    CamHub.beep("warn");
+    flash(`条码「${code}」对应多个商品，请在弹窗中选择具体 SKU`, "warn");
+    return openSkuPicker(code, candidates);
   }
 
   async function handleSkuScan(code) {
     const kw = code.trim();
     if (!kw) return;
 
-    // 0. 优先匹配自定义指令码（如 RK-001 → 固定 [编码 × 数量]）
     const cmdRule = findCommandCode(kw);
-    if (cmdRule) {
-      await executeCommandCode(cmdRule);
-      return;
-    }
+    if (cmdRule) return executeCommandCode(cmdRule);
 
+    if (!receiptSkuAvailable()) return warnReceiptSkuUnavailable();
     if (!S.trackingNo) {
       CamHub.beep("warn");
       flash("请先按 F1 扫描快递单号！", "warn");
       return setScanMode("tracking");
     }
 
-    // 1. 先检查当前清单中是否已有该 SKU / 69 码 / 辅助条码（直接 +1 正品）
-    const kl = kw.toLowerCase();
-    const hit = S.items.find((it) => itemMatchesBarcode(it, kl));
-    if (hit) {
-      hit.goodQty = (Number(hit.goodQty) || 0) + 1;
-      renderItems();
-      CamHub.setOverlay({ skuInfo: `${hit.skuId} 正:${hit.goodQty} 次:${hit.defectiveQty}` });
-      CamHub.beep("ok");
-      flash(`匹配条码「${kw}」→ SKU「${hit.skuId}」正品数 +1（当前 正:${hit.goodQty} / 次:${hit.defectiveQty}）`, "ok");
-      return;
+    const version = S.parcelVersion;
+    if (skuScanQueue?.version !== version) {
+      if (!canStartReceiptSkuAction() || $("sku-modal").open) return;
+      skuScanQueue = { version, tail: Promise.resolve() };
     }
-
-    // 2. 向聚水潭服务端按 69 码 / 辅助条码 / SKU 精确反查
-    flash(`正在按 69 码 / SKU 查询「${kw}」...`, "ok");
+    const queue = skuScanQueue;
+    const scan = queue.tail.then(async () => {
+      if (version !== S.parcelVersion) return;
+      if (pickerSession?.singleChoice && $("sku-modal").open) await pickerSession.closed;
+      if (version !== S.parcelVersion || !receiptSkuAvailable()) return;
+      await resolveSkuScan(kw);
+    });
+    queue.tail = scan.catch(() => {});
+    const tail = queue.tail;
     try {
-      const res = await api("/api/sku/resolve", {
-        owner_co_id: S.ownerCoId,
-        code: kw,
-      });
-      if (!res.ok) {
-        CamHub.beep("err");
-        return flash(res.msg || "未找到该商品", "err");
-      }
-      if (res.mode === "exact" && res.items && res.items.length) {
-        // 把刚扫的 69 码记到该条目上，后续连扫同一个 69 码直接秒级本地累加无需再发请求
-        for (const it of res.items) {
-          if (!it.skuCode) it.skuCode = kw;
-        }
-        mergeQueriedItems(res.items);
-        CamHub.beep("ok");
-        flash(`匹配 69 码「${kw}」→ ${res.items.map((x) => `${x.skuId} (${x.name || ""})`).join(", ")}`, "ok");
-        return;
-      }
-      if (res.mode === "candidates" && res.candidates) {
-        CamHub.beep("warn");
-        flash(`条码「${kw}」对应多个商品，请在弹窗中选择具体 SKU`, "warn");
-        openSkuPicker(kw, res.candidates);
-        return;
-      }
-    } catch (err) {
-      CamHub.beep("err");
-      flash(err.message || "查询商品失败", "err");
+      await scan;
+    } finally {
+      if (skuScanQueue === queue && queue.tail === tail) skuScanQueue = null;
     }
   }
 
-  function mergeQueriedItems(queriedList) {
-    for (const q of queriedList) {
-      const exist = S.items.find((x) => x.skuId === q.skuId);
-      if (exist) {
-        exist.goodQty = (Number(exist.goodQty) || 0) + 1;
+  async function resolveSkuScan(kw) {
+    const action = startReceiptSkuAction();
+    flash(`正在按 69 码 / SKU 查询「${kw}」...`, "ok");
+    try {
+      // 即使当前清单只有一个命中，也要检查货主档案中的一码多品。
+      const res = await api("/api/sku/resolve", { owner_co_id: S.ownerCoId, code: kw });
+      if (!receiptSkuActionCurrent(action)) return;
+      const candidates = barcodePickerRows(localBarcodeMatches(kw), res);
+      if (candidates.length) return showBarcodeChoices(action, kw, candidates);
+      if (!res.ok || res.mode !== "exact" || res.items?.length !== 1 || !skuIdOf(res.items[0])) {
+        CamHub.beep("err");
+        return flash(res.msg || "未找到该商品", "err");
+      }
+      mergeQueriedItems(res.items);
+      const item = res.items[0];
+      CamHub.beep("ok");
+      flash(`匹配条码「${kw}」→ SKU「${skuIdOf(item)}」正品数 +1`, "ok");
+    } catch (err) {
+      if (!receiptSkuActionCurrent(action)) return;
+      const candidates = barcodePickerRows(localBarcodeMatches(kw));
+      if (candidates.length) return showBarcodeChoices(action, kw, candidates);
+      CamHub.beep("err");
+      flash(err.message || "查询商品失败", "err");
+    } finally {
+      finishReceiptSkuAction(action);
+    }
+  }
+
+  function mergeQueriedItems(items) {
+    applySkuChanges(items.map((item) => ({ item, goodQty: 1, defectiveQty: 0 })));
+  }
+
+  function applySkuChanges(changes) {
+    const current = uniqueSkuRows(S.items);
+    for (const { item, goodQty, defectiveQty } of changes) {
+      const sid = skuIdOf(item);
+      const existing = current.get(sid);
+      if (existing) {
+        existing.goodQty = (Number(existing.goodQty) || 0) + goodQty;
+        existing.defectiveQty = (Number(existing.defectiveQty) || 0) + defectiveQty;
       } else {
-        S.items.push({
-          ...q,
-          goodQty: Math.max(1, Number(q.currentQty || 1)),
-          defectiveQty: 0,
-        });
+        const added = { ...item, skuId: sid, goodQty, defectiveQty };
+        S.items.push(added);
+        current.set(sid, added);
       }
     }
     renderItems();
-    const last = queriedList[queriedList.length - 1];
-    if (last) {
-      CamHub.setOverlay({ skuInfo: buildSkuSummary() });
-    }
+    CamHub.setOverlay({ skuInfo: buildSkuSummary() });
   }
 
   function buildSkuSummary() {
@@ -639,65 +900,101 @@
   }
 
   // ==================== 搜索选品弹窗 ====================
+  function pickerIsCurrent(session) {
+    return session !== null && pickerSession === session && $("sku-modal").open && (
+      session.target === "cmdcode" || (session.version === S.parcelVersion && receiptSkuAvailable())
+    );
+  }
+
   async function openSkuPicker(initialKw = "", presetRows = null, target = "receive") {
+    if ($("sku-modal").open) return;
+    if (target === "cmdcode" && receiptSkuPending()) {
+      $("cmd-tip").textContent = "⚠ 正在处理收货扫码，请稍后重试";
+      return;
+    }
+    if (target === "receive") {
+      if (!canStartReceiptSkuAction(presetRows !== null)) return;
+      if (!S.trackingNo) return flash("请先扫描快递单号，再搜索选品", "warn");
+    }
+
     let targetOwnerId = S.ownerCoId;
     let targetOwnerName = S.ownerName;
-
     if (target === "cmdcode") {
-      const cmdOwnerSel = $("cmd-owner");
-      const chosen = Number(cmdOwnerSel?.value || 0);
+      const chosen = Number($("cmd-owner")?.value || 0);
       if (chosen > 0) {
         targetOwnerId = chosen;
-        const p = S.partners.find((x) => x.coId === chosen);
-        targetOwnerName = p ? p.coName : String(chosen);
+        const partner = S.partners.find((x) => x.coId === chosen);
+        targetOwnerName = partner ? partner.coName : String(chosen);
       }
     }
 
     if (targetOwnerId === 2147483647 || targetOwnerId <= 0) {
       CamHub.beep("warn");
-      const msg =
-        target === "cmdcode"
-          ? "请先在「适用收货商家」中选择具体货主（或在收货页先选定商家），再搜索商品"
-          : "请先在上方「收货商家」中选择具体货主，再搜索选品";
+      const msg = target === "cmdcode"
+        ? "请先在「适用收货商家」中选择具体货主（或在收货页先选定商家），再搜索商品"
+        : "请先在上方「收货商家」中选择具体货主，再搜索选品";
       if (target === "cmdcode") $("cmd-tip").textContent = "⚠ " + msg;
       else flash(msg, "warn");
       return;
     }
 
+    const dialog = $("sku-modal");
+    const session = { target, version: S.parcelVersion, singleChoice: presetRows !== null, query: null };
+    if (session.singleChoice) {
+      session.closed = new Promise((resolve) => {
+        function onClose() {
+          if (pickerSession === session && dialog.open) return;
+          dialog.removeEventListener("close", onClose);
+          resolve();
+        }
+        dialog.addEventListener("close", onClose);
+      });
+    }
+    pickerSession = session;
     S.pickerTarget = target;
     S.pickerOwnerId = targetOwnerId;
     S.pickerSelected.clear();
-    $("sku-modal-title").textContent =
-      (target === "cmdcode" ? "为指令码搜索并添加商品" : "搜索并添加商品") + ` · ${targetOwnerName}`;
+    const title = target === "cmdcode" ? "为指令码搜索并添加商品"
+      : session.singleChoice ? "请选择条码对应的 SKU" : "搜索并添加商品";
+    $("sku-modal-title").textContent = `${title} · ${targetOwnerName}`;
     $("btn-sku-modal-add").textContent = target === "cmdcode" ? "加入指令码商品列表" : "加入当前收货单";
+    $("btn-sku-modal-add").disabled = false;
     $("sku-search-input").value = initialKw;
-    $("sku-modal").showModal();
-    if (presetRows) {
+    $("sku-search-input").disabled = session.singleChoice;
+    $("btn-sku-search").disabled = session.singleChoice;
+    dialog.showModal();
+    if (session.singleChoice) {
       renderPickerRows(presetRows);
+      $("sku-modal-tbody").querySelector("input")?.focus();
     } else {
+      $("sku-search-input").focus();
       await queryPickerCatalog(initialKw);
     }
-    $("sku-search-input").focus();
   }
 
   async function queryPickerCatalog(kw) {
-    $("sku-modal-tbody").innerHTML = "";
-    $("sku-modal-empty").hidden = false;
+    const session = pickerSession;
+    if (!pickerIsCurrent(session) || session.singleChoice || $("btn-sku-modal-add").disabled) return;
+    const query = {};
+    session.query = query;
+    const current = () => pickerIsCurrent(session) && session.query === query;
+    renderPickerRows([]);
     $("sku-modal-empty").textContent = "正在加载商品列表...";
     try {
       const res = await api("/api/sku/catalog", {
-        owner_co_id: S.pickerOwnerId || S.ownerCoId,
+        owner_co_id: S.pickerOwnerId,
         keyword: kw,
         page: 1,
         page_size: 60,
       });
+      if (!current()) return;
       if (!res.ok) {
         $("sku-modal-empty").textContent = res.msg || "加载失败";
         return;
       }
       renderPickerRows(res.rows || []);
     } catch (err) {
-      $("sku-modal-empty").textContent = err.message || "加载出错";
+      if (current()) $("sku-modal-empty").textContent = err.message || "加载出错";
     }
   }
 
@@ -715,11 +1012,12 @@
     empty.hidden = true;
     tbody.innerHTML = rows
       .map((r) => {
-        const sid = String(r.sku_id || "");
+        const sid = skuIdOf(r);
+        const input = pickerSession.singleChoice ? 'type="radio" name="sku-choice"' : 'type="checkbox"';
         const checked = S.pickerSelected.has(sid) ? "checked" : "";
         return `
         <tr data-skuid="${esc(sid)}" style="cursor:pointer">
-          <td><input type="checkbox" ${checked} style="width:16px;height:16px;accent-color:var(--c-primary)"></td>
+          <td><input ${input} ${checked} style="width:16px;height:16px;accent-color:var(--c-primary)"></td>
           <td class="mono" style="font-weight:700">${esc(sid)}</td>
           <td>${esc(r.name || "")}</td>
           <td>${esc(r.properties_value || "")}</td>
@@ -735,12 +1033,14 @@
   }
 
   async function confirmSkuPicker() {
+    const session = pickerSession;
+    if (!pickerIsCurrent(session)) return;
     const skuIds = [...S.pickerSelected];
-    if (!skuIds.length) return;
+    if (!skuIds.length || (session.singleChoice && skuIds.length !== 1)) return;
 
     if (S.pickerTarget === "cmdcode") {
       for (const sid of skuIds) {
-        const row = S.pickerRows.find((r) => String(r.sku_id || "") === sid) || {};
+        const row = S.pickerRows.find((r) => skuIdOf(r) === sid) || {};
         const exist = S.cmdDraftItems.find((x) => x.skuId === sid);
         if (exist) {
           exist.goodQty = (Number(exist.goodQty) || 0) + 1;
@@ -761,92 +1061,138 @@
       return;
     }
 
+    if (!canStartReceiptSkuAction(session.singleChoice)) return;
+    const action = startReceiptSkuAction();
     const btn = $("btn-sku-modal-add");
     btn.disabled = true;
+    const current = () => pickerIsCurrent(session) && receiptSkuActionCurrent(action);
     try {
-      const res = await api("/api/sku/query", {
-        owner_co_id: S.pickerOwnerId || S.ownerCoId,
-        sku_ids: skuIds,
-      });
-      if (!res.ok) {
-        CamHub.beep("err");
-        return flash(res.msg || "获取商品明细失败", "err");
+      const items = uniqueSkuRows(S.items);
+      const missingIds = skuIds.filter((sid) => !items.has(sid));
+      if (missingIds.length) {
+        const res = await api("/api/sku/query", { owner_co_id: S.pickerOwnerId, sku_ids: missingIds });
+        if (!current()) return;
+        if (!res.ok) {
+          CamHub.beep("err");
+          return flash(res.msg || "获取商品明细失败", "err");
+        }
+        for (const [sid, item] of uniqueSkuRows(res.items || [])) items.set(sid, item);
       }
-      mergeQueriedItems(res.items || []);
+      if (skuIds.some((sid) => !items.has(sid))) {
+        CamHub.beep("err");
+        return flash("部分所选 SKU 未返回商品明细，请重试", "err");
+      }
+      mergeQueriedItems(skuIds.map((sid) => items.get(sid)));
       $("sku-modal").close();
       CamHub.beep("ok");
-      flash(`已批量加入 ${skuIds.length} 个商品：${skuIds.join(", ")}`, "ok");
+      flash(`已加入 ${skuIds.length} 个商品：${skuIds.join(", ")}`, "ok");
     } catch (err) {
-      flash(err.message || "添加失败", "err");
+      if (current()) flash(err.message || "添加失败", "err");
     } finally {
-      btn.disabled = false;
+      finishReceiptSkuAction(action);
+      if (pickerSession === session) btn.disabled = false;
     }
   }
 
   // ==================== 提交收货入库 ====================
   async function saveCurrentGoods() {
+    if (S.parcelBusy || S.lookupPending) return false;
+    if (S.saveOutcomeUnknown) {
+      flash("该单的入库结果待核对，请先到聚水潭确认，请勿直接重试", "warn");
+      return false;
+    }
+    if (receiptSkuPending() || ($("sku-modal").open && S.pickerTarget === "receive")) {
+      flash("请先完成当前商品查询或选择，再提交入库", "warn");
+      return false;
+    }
     if (!S.trackingNo) {
       CamHub.beep("warn");
-      return flash("请先扫描快递单号", "warn");
+      flash("请先扫描快递单号", "warn");
+      return false;
     }
     if (S.ownerCoId === 2147483647 || S.ownerCoId <= 0) {
       CamHub.beep("warn");
-      return flash("请先选择具体的收货商家，不能用「所有商家」直接提交入库", "warn");
+      flash("请先选择具体的收货商家，不能用「所有商家」直接提交入库", "warn");
+      return false;
     }
     const validItems = S.items.filter((it) => (Number(it.goodQty) || 0) + (Number(it.defectiveQty) || 0) > 0);
     if (!validItems.length) {
       CamHub.beep("warn");
-      return flash("请至少添加 1 件数量大于 0 的商品", "warn");
+      flash("请至少添加 1 件数量大于 0 的商品", "warn");
+      return false;
     }
 
-    const btn = $("btn-save-goods");
-    btn.disabled = true;
+    setParcelBusy(true);
+    invalidateParcelWork();
     flash("正在提交聚水潭收货入库...", "ok");
 
-    const activeVid = CamHub.activeVideoId();
+    const sessionVersion = S.sessionVersion;
+    const videoMeta = currentVideoMeta();
+    const activeVid = CamHub.activeVideoId(videoMeta);
+    const videoId = activeVid || S.parcelVideoId;
     const skuSummary = buildSkuSummary();
+    const autoStop = CamHub.state.settings.auto_stop_on_save;
+    const payload = {
+      owner_co_id: S.ownerCoId,
+      owner_name: S.ownerName,
+      tracking_no: S.trackingNo,
+      items: validItems,
+      is_info_order: S.isInfoOrder,
+      order_meta: S.orderMeta,
+      question_type: $("question-select").value || null,
+      remark: $("remark-input").value.trim(),
+      allow_repeat: $("chk-allow-repeat").checked,
+      video_id: videoId,
+    };
     try {
-      const res = await api("/api/scan/save", {
-        owner_co_id: S.ownerCoId,
-        owner_name: S.ownerName,
-        tracking_no: S.trackingNo,
-        items: validItems,
-        is_info_order: S.isInfoOrder,
-        order_meta: S.orderMeta,
-        question_type: $("question-select").value || null,
-        remark: $("remark-input").value.trim(),
-        allow_repeat: $("chk-allow-repeat").checked,
-        video_id: activeVid,
-      });
+      let res;
+      try {
+        res = await api("/api/scan/save", payload);
+        if (typeof res?.ok !== "boolean") throw new Error("响应格式无效");
+      } catch (err) {
+        if (sessionVersion === S.sessionVersion) {
+          S.saveOutcomeUnknown = true;
+          CamHub.beep("warn");
+          flash(`未收到明确的入库结果，请先到聚水潭核对，请勿直接重试${err.message ? ` ｜ ${err.message}` : ""}`, "warn");
+        }
+        return false;
+      }
+      if (sessionVersion !== S.sessionVersion) return true;
       if (!res.ok) {
-        CamHub.beep("err");
-        return flash(res.msg || "入库提交失败", "err");
+        S.saveOutcomeUnknown = Boolean(res.outcome_unknown);
+        const unknownMessage = "该单的入库结果待核对，请先到聚水潭确认，请勿直接重试";
+        CamHub.beep(S.saveOutcomeUnknown ? "warn" : "err");
+        flash(res.msg || (S.saveOutcomeUnknown ? unknownMessage : "入库提交失败"), S.saveOutcomeUnknown ? "warn" : "err");
+        return false;
       }
 
       const d = res.result || {};
       const asStr = (d.asIds || []).join(", ");
       const ioStr = (d.ioIds || []).join(", ");
-      const savedTracking = S.trackingNo;
-
-      // 若勾选入库后自动结束录像，立即收尾并绑定 receipt_id
-      if (CamHub.state.settings.auto_stop_on_save && CamHub.isRecording()) {
-        await CamHub.stopRecording({ sku_summary: skuSummary, receipt_id: res.receipt_id });
+      const warnings = res.warning ? [res.warning] : [];
+      if (autoStop && activeVid) {
+        try {
+          const stopped = await queueRecording(() => CamHub.stopRecording({ video_id: activeVid, sku_summary: skuSummary, receipt_id: res.receipt_id }));
+          if (stopped !== activeVid) warnings.push("该单录像未能正常收尾，请查看录像库");
+        } catch (err) {
+          warnings.push(`录像收尾失败：${err.message}`);
+          CamHub.beep("saved");
+        }
       } else {
         CamHub.beep("saved");
       }
 
+      if (sessionVersion !== S.sessionVersion) return true;
       updateTodayStats(res.stats);
-      clearCurrentParcel(true);
+      clearCurrentParcel(true, CamHub.isRecording());
       flash(
-        `✓ 入库成功！单号 ${savedTracking} ｜ 售后单: [${asStr}] ｜ 入库单: [${ioStr}]${d.message ? " ｜ " + d.message : ""}`,
-        "ok"
+        [`✓ 入库成功！单号 ${payload.tracking_no} ｜ 售后单: [${asStr}] ｜ 入库单: [${ioStr}]`, d.message, ...warnings].filter(Boolean).join(" ｜ "),
+        warnings.length ? "warn" : "ok"
       );
       setScanMode("tracking");
-    } catch (err) {
-      CamHub.beep("err");
-      flash(err.message || "提交入库异常", "err");
+      return true;
     } finally {
-      btn.disabled = false;
+      setParcelBusy(false);
     }
   }
 
@@ -932,7 +1278,10 @@
             <div>${esc(c.owner_name || "—")}</div>
             <div class="sku-sub">${esc(c.sku_summary || c.rel_path)}</div>
           </td>
-          <td class="mono">${Number(c.duration_sec || 0).toFixed(1)}s<div class="sku-sub">${mb} MB</div></td>
+          <td class="mono">${Number(c.duration_sec || 0).toFixed(1)}s<div class="sku-sub">${mb} MB</div>
+            ${c.status === "interrupted" ? '<span class="badge badge-warn">录像中断</span>' : ""}
+            ${c.status === "recording" ? '<span class="badge">未结束</span>' : ""}
+          </td>
           <td style="white-space:nowrap">
             <button type="button" class="btn btn-primary btn-sm" data-vid-play="${c.id}" data-vid-title="${esc(c.tracking_no || c.rel_path)}" data-vid-meta="${esc(c.created_at + " · " + c.rel_path)}">▶ 播放</button>
             <button type="button" class="btn btn-ghost btn-sm" data-vid-loc="${esc(c.rel_path)}">📂</button>
@@ -1088,80 +1437,107 @@
   }
 
   async function executeCommandCode(rule) {
+    if (!canStartReceiptSkuAction() || $("sku-modal").open) return;
     if (!S.trackingNo) {
       CamHub.beep("warn");
       flash(`已识别指令码「${rule.code}」，请先按 F1 扫描快递单号！`, "warn");
       return setScanMode("tracking");
     }
 
-    // 若指令码绑定了特定收货商家，自动切换
-    if (rule.owner_co_id && Number(rule.owner_co_id) > 0 && Number(rule.owner_co_id) !== S.ownerCoId) {
-      const sel = $("owner-select");
-      if ([...sel.options].some((o) => Number(o.value) === Number(rule.owner_co_id))) {
-        sel.value = String(rule.owner_co_id);
-        await onOwnerChanged();
-      }
-    }
-
-    if (S.ownerCoId === 2147483647 || S.ownerCoId <= 0) {
+    const commandKey = String(rule.code || "").trim().toLowerCase();
+    if (appliedAutoSaveCommands.get(S.items)?.has(commandKey)) {
       CamHub.beep("warn");
-      return flash(`指令码「${rule.code}」执行失败：请先在顶部选择具体的收货商家`, "warn");
+      return flash(`指令码「${rule.code}」的商品已加入，请按 Ctrl+Enter 重试入库`, "warn");
     }
 
-    flash(`⚡ 正在执行指令码「${rule.code}」${rule.name ? "（" + rule.name + "）" : ""}...`, "ok");
-    const addedSummary = [];
-
-    for (const cfgItem of rule.items || []) {
-      const codeOrSku = String(cfgItem.skuId || "").trim();
-      const addGood = Math.max(0, Number(cfgItem.goodQty) || 0);
-      const addDef = Math.max(0, Number(cfgItem.defectiveQty) || 0);
-      if (!codeOrSku || addGood + addDef <= 0) continue;
-
-      // 先检查是否已在当前清单中
-      const existing = S.items.find((it) => itemMatchesBarcode(it, codeOrSku.toLowerCase()));
-      if (existing) {
-        existing.goodQty = (Number(existing.goodQty) || 0) + addGood;
-        existing.defectiveQty = (Number(existing.defectiveQty) || 0) + addDef;
-        addedSummary.push(`${existing.skuId}×(正${addGood}${addDef ? "/次" + addDef : ""})`);
-        continue;
+    const trackingNo = S.trackingNo;
+    const action = startReceiptSkuAction();
+    try {
+      const ruleOwner = Number(rule.owner_co_id) || 0;
+      if (ruleOwner > 0 && ruleOwner !== S.ownerCoId) {
+        const sel = $("owner-select");
+        const canSelectOwner = S.ownerCoId === 2147483647 && !S.isInfoOrder && !S.items.length && !S.parcelVideoId
+          && [...sel.options].some((option) => Number(option.value) === ruleOwner);
+        if (!canSelectOwner) {
+          CamHub.beep("warn");
+          return flash(`指令码「${rule.code}」适用于指定商家，请切换至该商家后重新扫描快递单号`, "warn");
+        }
+        sel.value = String(ruleOwner);
+        const ownerChange = onOwnerChanged();
+        action.version = S.parcelVersion;
+        await ownerChange;
+        if (!receiptSkuActionCurrent(action) || S.trackingNo !== trackingNo || S.ownerCoId !== ruleOwner) return;
       }
 
-      // 通过 /api/sku/resolve 解析（支持指令码里填 SKU 编码或 69 码）
-      const res = await api("/api/sku/resolve", {
-        owner_co_id: S.ownerCoId,
-        code: codeOrSku,
-      });
-      if (!res.ok || res.mode !== "exact" || !res.items || !res.items.length) {
+      const owner = S.ownerCoId;
+      if (owner === 2147483647 || owner <= 0) {
+        CamHub.beep("warn");
+        return flash(`指令码「${rule.code}」执行失败：请先在顶部选择具体的收货商家`, "warn");
+      }
+
+      flash(`⚡ 正在执行指令码「${rule.code}」${rule.name ? "（" + rule.name + "）" : ""}...`, "ok");
+      const changes = [];
+      const resolved = new Map();
+      for (const entry of rule.items || []) {
+        const code = skuIdOf(entry);
+        const goodQty = Math.max(0, Number(entry.goodQty) || 0);
+        const defectiveQty = Math.max(0, Number(entry.defectiveQty) || 0);
+        if (!code || !Number.isSafeInteger(goodQty) || !Number.isSafeInteger(defectiveQty) || goodQty + defectiveQty <= 0) {
+          CamHub.beep("err");
+          return flash(`指令码「${rule.code}」包含无效的编码或数量，请检查指令码配置`, "err");
+        }
+
+        const key = code.toLowerCase();
+        let item = resolved.get(key);
+        if (!item) {
+          const result = await api("/api/sku/resolve", { owner_co_id: owner, code });
+          if (!receiptSkuActionCurrent(action)) return;
+          const localMatches = localBarcodeMatches(key);
+          if (!result.ok || result.mode !== "exact" || result.items?.length !== 1 || !skuIdOf(result.items[0])
+              || barcodePickerRows(localMatches, result).length) {
+            CamHub.beep("err");
+            return flash(
+              `指令码「${rule.code}」中的编码「${code}」在当前商家下未唯一匹配，请检查指令码配置`,
+              "err"
+            );
+          }
+          item = result.items[0];
+          resolved.set(key, item);
+        }
+        changes.push({ item, goodQty, defectiveQty });
+      }
+
+      if (!changes.length) {
         CamHub.beep("err");
-        return flash(
-          `指令码「${rule.code}」中的编码「${codeOrSku}」在当前商家下未唯一匹配，请检查指令码配置`,
-          "err"
-        );
+        return flash(`指令码「${rule.code}」未配置有效商品`, "err");
       }
-      const q = res.items[0];
-      const existBySku = S.items.find((x) => x.skuId === q.skuId);
-      if (existBySku) {
-        existBySku.goodQty = (Number(existBySku.goodQty) || 0) + addGood;
-        existBySku.defectiveQty = (Number(existBySku.defectiveQty) || 0) + addDef;
+      applySkuChanges(changes);
+      const summary = changes.map(({ item, goodQty, defectiveQty }) =>
+        `${skuIdOf(item)}×(正${goodQty}${defectiveQty ? "/次" + defectiveQty : ""})`
+      ).join("、");
+
+      if (rule.auto_save) {
+        const items = S.items;
+        const applied = appliedAutoSaveCommands.get(items) || new Set();
+        applied.add(commandKey);
+        appliedAutoSaveCommands.set(items, applied);
+        finishReceiptSkuAction(action);
+        flash(`⚡ 指令码「${rule.code}」已加载 ${summary}，正在自动入库...`, "ok");
+        const saved = await saveCurrentGoods();
+        if (!saved && !S.saveOutcomeUnknown && S.items === items) {
+          flash(`${$("scan-flash").textContent || "入库未完成"} ｜ 商品已加入，请按 Ctrl+Enter 重试入库`, "err");
+        }
       } else {
-        S.items.push({
-          ...q,
-          goodQty: addGood,
-          defectiveQty: addDef,
-        });
+        CamHub.beep("ok");
+        flash(`⚡ 指令码「${rule.code}」已填入：${summary}（核对后按 Ctrl+Enter 入库）`, "ok");
       }
-      addedSummary.push(`${q.skuId}×(正${addGood}${addDef ? "/次" + addDef : ""})`);
-    }
-
-    renderItems();
-    CamHub.setOverlay({ skuInfo: buildSkuSummary() });
-
-    if (rule.auto_save) {
-      flash(`⚡ 指令码「${rule.code}」已加载 ${addedSummary.join("、")}，正在自动入库...`, "ok");
-      await saveCurrentGoods();
-    } else {
-      CamHub.beep("ok");
-      flash(`⚡ 指令码「${rule.code}」已填入：${addedSummary.join("、")}（核对后按 Ctrl+Enter 入库）`, "ok");
+    } catch (err) {
+      if (receiptSkuActionCurrent(action)) {
+        CamHub.beep("err");
+        flash(err.message || `指令码「${rule.code}」执行失败`, "err");
+      }
+    } finally {
+      finishReceiptSkuAction(action);
     }
   }
 
@@ -1424,10 +1800,32 @@
     });
 
     $("btn-logout").addEventListener("click", async () => {
-      if (CamHub.isRecording()) await CamHub.stopRecording();
-      CamHub.stopCameraOnly();
-      await api("/api/auth/logout", {});
-      showLogin("已安全退出登录");
+      if (S.parcelBusy) return;
+      setParcelBusy(true);
+      if (S.lookupPending) clearCurrentParcel(true, true);
+      else invalidateParcelWork();
+      let warning = "";
+      try {
+        await queueRecording(async () => {
+          try {
+            await stopCurrentRecording();
+          } finally {
+            await CamHub.stopCameraOnly();
+          }
+        });
+      } catch (err) {
+        warning = ` ｜ 录像收尾失败：${err.message}`;
+      }
+      try {
+        const res = await api("/api/auth/logout", {});
+        if (!res.ok) throw new Error(res.msg || "退出登录失败");
+        clearParcelOverlay();
+        showLogin(`已安全退出登录${warning}`, false);
+      } catch (err) {
+        if (S.user) flash(`${err.message}${warning}`, "err");
+      } finally {
+        setParcelBusy(false);
+      }
     });
 
     $("owner-select").addEventListener("change", onOwnerChanged);
@@ -1441,8 +1839,9 @@
 
     // 扫码输入框回车
     $("scan-input").addEventListener("keydown", async (e) => {
-      if (e.key !== "Enter") return;
+      if (e.key !== "Enter" || e.ctrlKey || e.isComposing) return;
       e.preventDefault();
+      if (S.parcelBusy || (S.lookupPending && S.scanMode === "sku")) return;
       const val = $("scan-input").value.trim();
       $("scan-input").value = "";
       if (!val) return;
@@ -1478,12 +1877,13 @@
         openSkuPicker("");
       } else if (e.ctrlKey && e.key === "Enter") {
         e.preventDefault();
-        saveCurrentGoods();
+        if (!e.repeat && !e.isComposing) saveCurrentGoods();
       }
     });
 
     // 商品表正/次品数量步进与删除
     $("items-tbody").addEventListener("click", (e) => {
+      if (S.parcelBusy || S.lookupPending || S.saveOutcomeUnknown) return;
       const btn = e.target.closest("button[data-act]");
       if (!btn) return;
       const tr = btn.closest("tr");
@@ -1506,6 +1906,10 @@
       const idx = Number(inp.closest("tr").dataset.idx);
       const it = S.items[idx];
       if (!it) return;
+      if (S.parcelBusy || S.lookupPending || S.saveOutcomeUnknown) {
+        inp.value = inp.dataset.act === "g-inp" ? it.goodQty : it.defectiveQty;
+        return;
+      }
       const val = Math.max(0, parseInt(inp.value || "0", 10) || 0);
       if (inp.dataset.act === "g-inp") it.goodQty = val;
       if (inp.dataset.act === "d-inp") it.defectiveQty = val;
@@ -1522,6 +1926,7 @@
 
     $("btn-save-goods").addEventListener("click", saveCurrentGoods);
     $("btn-snap-photo").addEventListener("click", async () => {
+      if (S.parcelBusy || S.lookupPending) return;
       try {
         const r = await CamHub.capturePhoto();
         flash(`📸 拍照存证已保存：${r.rel_path}`, "ok");
@@ -1540,10 +1945,15 @@
     });
     $("sku-modal-tbody").addEventListener("click", (e) => {
       const tr = e.target.closest("tr[data-skuid]");
-      if (!tr) return;
+      if (!tr || $("btn-sku-modal-add").disabled) return;
       const sid = tr.dataset.skuid;
-      const chk = tr.querySelector("input[type=checkbox]");
-      if (e.target !== chk) chk.checked = !chk.checked;
+      const chk = tr.querySelector("input");
+      if (pickerSession.singleChoice) {
+        S.pickerSelected.clear();
+        chk.checked = true;
+      } else if (e.target !== chk) {
+        chk.checked = !chk.checked;
+      }
       if (chk.checked) S.pickerSelected.add(sid);
       else S.pickerSelected.delete(sid);
       updatePickerSelectedText();
@@ -1560,31 +1970,48 @@
     $("btn-goto-settings").addEventListener("click", () => switchTab("settings"));
     $("btn-cam-start-inline").addEventListener("click", async () => {
       try {
-        await CamHub.startCamera();
-        await refreshCameraList(CamHub.state.settings.camera_id);
+        if (await reconnectCamera()) await refreshCameraList(CamHub.state.settings.camera_id);
       } catch (err) {
         flash(err.message, "err");
       }
     });
     $("btn-cam-rec").addEventListener("click", async () => {
+      if (S.parcelBusy || S.lookupPending) return;
+      setParcelBusy(true);
       try {
-        await CamHub.startRecording({
-          tracking_no: S.trackingNo,
-          owner_co_id: S.ownerCoId,
-          owner_name: S.ownerName,
-          order_soid: S.orderMeta?.soId || "",
+        await queueRecording(async () => {
+          if (!S.trackingNo) {
+            await CamHub.stopRecording({ reason: "switch" });
+            clearParcelOverlay();
+          }
+          await CamHub.startRecording(currentVideoMeta());
         });
       } catch (err) {
         flash(err.message, "err");
+      } finally {
+        setParcelBusy(false);
       }
     });
     const handleManualStopRec = async () => {
-      await CamHub.stopRecording({ sku_summary: buildSkuSummary() });
-      flash("■ 录像已手动终止并保存到本地录像库", "ok");
+      if (S.parcelBusy || S.lookupPending) return;
+      setParcelBusy(true);
+      try {
+        const vid = await queueRecording(stopCurrentRecording);
+        if (vid) flash("■ 录像已手动终止并保存到本地录像库", "ok");
+      } catch (err) {
+        flash(`录像收尾失败：${err.message}`, "warn");
+      } finally {
+        setParcelBusy(false);
+      }
     };
     $("btn-cam-stop").addEventListener("click", handleManualStopRec);
     $("btn-side-stop-rec").addEventListener("click", handleManualStopRec);
     $("btn-top-stop-rec").addEventListener("click", handleManualStopRec);
+    window.addEventListener("camera-recording-error", (e) => {
+      if (!S.user) return;
+      flash(e.detail.msg, "warn");
+      if (document.querySelector('main .view.active[data-view="videos"]')) loadVideos().catch(() => {});
+    });
 
     // 指令码入库模块事件
     renderCmdDraftItems();
@@ -1670,6 +2097,7 @@
       }
     });
     $("btn-cam-snap").addEventListener("click", async () => {
+      if (S.parcelBusy || S.lookupPending) return;
       try {
         const r = await CamHub.capturePhoto();
         flash(`📸 抓拍成功：${r.rel_path}`, "ok");
@@ -1723,7 +2151,7 @@
     });
     $("btn-enum-cams").addEventListener("click", async () => {
       try {
-        if (!CamHub.isReady()) await CamHub.startCamera();
+        if (!CamHub.isReady() && !(await reconnectCamera())) return;
         await refreshCameraList(CamHub.state.settings.camera_id);
         $("settings-tip").textContent = "已刷新摄像头设备列表";
       } catch (err) {
@@ -1734,9 +2162,10 @@
     $("btn-refresh-env").addEventListener("click", loadEnvStatus);
     $("btn-test-cam").addEventListener("click", async () => {
       try {
+        if (S.parcelBusy || S.lookupPending) return;
         await saveVideoSettings();
         CamHub.showDock(true);
-        await CamHub.startCamera();
+        if (!(await reconnectCamera())) return;
         $("settings-tip").textContent = "✓ 摄像头预览已启动";
       } catch (err) {
         $("settings-tip").textContent = "摄像头启动失败：" + err.message;
