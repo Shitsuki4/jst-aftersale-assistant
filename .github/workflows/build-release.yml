@@ -56,6 +56,7 @@ jobs:
           path: |
             dist/installer/*.exe
             dist/*.zip
+            dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release (on tag push)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -64,4 +65,40 @@ jobs:
           files: |
             dist/installer/*.exe
             dist/*.zip
+            dist/SHA256SUMS.txt
           generate_release_notes: true
+
+      - name: Add gh-proxy mirror download links to release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          APP_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          body=$(gh release view "$RELEASE_TAG" --json body --jq '.body // ""')
+          body=$(printf '%s\n' "$body" | awk '
+            /<!-- gh-proxy-links:start -->/ {skip=1; next}
+            /<!-- gh-proxy-links:end -->/ {skip=0; next}
+            !skip {print}
+          ')
+          {
+            echo '<!-- gh-proxy-links:start -->'
+            echo '## 国内加速下载（gh-proxy.com）'
+            echo
+            echo '> 以下链接由 [gh-proxy.com](https://gh-proxy.com) 加速，文件与官方 Release 完全一致，可用 `SHA256SUMS.txt` 校验。'
+            echo
+            for asset in \
+              "AfterSaleAssistant-Setup-v${APP_VERSION}.exe" \
+              "AfterSaleAssistant-Portable-v${APP_VERSION}.zip" \
+              "SHA256SUMS.txt"; do
+              echo "- [${asset}](https://gh-proxy.com/https://github.com/${GH_REPO}/releases/download/${RELEASE_TAG}/${asset})"
+            done
+            echo '<!-- gh-proxy-links:end -->'
+            echo
+            printf '%s\n' "$body"
+          } > release-notes.md
+          gh release edit "$RELEASE_TAG" --notes-file release-notes.md
+          echo "Updated release notes with gh-proxy mirror links for $RELEASE_TAG"

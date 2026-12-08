@@ -2,8 +2,20 @@
 
 参考 [jst-batch-inbound](https://github.com/Shitsuki4/jst-batch-inbound) 的登录机制、方向 C 卡片工作台 UI、独立桌面封装与开箱视频举证设计，基于聚水潭三方仓**售后扫描登记**真实接口开发。
 
+当前版本：**v1.0.0**　·　[GitHub Releases 下载](https://github.com/Shitsuki4/jst-aftersale-assistant/releases)
+
 - **独立桌面程序**：内置 WebView2 桌面窗口封装（`AfterSaleAssistant.exe`），**不依赖外部浏览器**。
 - **智能安装包**：集成 FFmpeg 录像转码组件与 WebView2 运行时；安装时自动检测当前电脑环境，**如已存在录像/运行组件（包括已装过参考收货小助手的共享组件），自动跳过组件安装，仅安装程序本体**。
+
+## 下载与安装
+
+在 [Releases](https://github.com/Shitsuki4/jst-aftersale-assistant/releases) 下载（国内网络可直接使用右侧 **gh-proxy.com 镜像加速地址**，与官方文件完全一致，支持 `SHA256SUMS.txt` 校验）：
+
+| 文件 | 适用场景 | 官方直链 | 国内加速（gh-proxy.com） |
+| --- | --- | --- | --- |
+| `AfterSaleAssistant-Setup-v1.0.0.exe` | **推荐**。智能环境检测安装包（集成 FFmpeg + WebView2，已有组件自动跳过仅装本体） | [下载](https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.0/AfterSaleAssistant-Setup-v1.0.0.exe) | [加速下载](https://gh-proxy.com/https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.0/AfterSaleAssistant-Setup-v1.0.0.exe) |
+| `AfterSaleAssistant-Portable-v1.0.0.zip` | 免安装便携版（自动复用本机 FFmpeg 与 WebView2） | [下载](https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.0/AfterSaleAssistant-Portable-v1.0.0.zip) | [加速下载](https://gh-proxy.com/https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.0/AfterSaleAssistant-Portable-v1.0.0.zip) |
+| `SHA256SUMS.txt` | SHA-256 校验值 | [查看](https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.0/SHA256SUMS.txt) | [加速查看](https://gh-proxy.com/https://github.com/Shitsuki4/jst-aftersale-assistant/releases/download/v1.0.0/SHA256SUMS.txt) |
 
 ## 核心功能
 

@@ -102,3 +102,19 @@ if (-not $SkipInstaller) {
     Write-Warning "本机未安装 Inno Setup 6（ISCC.exe），已跳过本地 .exe 安装包编译。推送到 GitHub 后 Actions 会自动编译安装包并发布 Release。"
   }
 }
+
+# 生成 SHA256SUMS.txt 方便校验
+$sumLines = @()
+$sumTargets = @()
+$setupFile = Join-Path $Root "dist\installer\AfterSaleAssistant-Setup-v$Version.exe"
+if (Test-Path $setupFile) { $sumTargets += $setupFile }
+if (Test-Path $ZipOut) { $sumTargets += $ZipOut }
+foreach ($t in $sumTargets) {
+  $h = (Get-FileHash -Path $t -Algorithm SHA256).Hash.ToLowerInvariant()
+  $sumLines += "$h  $(Split-Path -Leaf $t)"
+}
+if ($sumLines.Count -gt 0) {
+  $sumPath = Join-Path $Root "dist\SHA256SUMS.txt"
+  [System.IO.File]::WriteAllText($sumPath, (($sumLines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding $false))
+  Write-Host "==> 校验文件已生成：$sumPath" -ForegroundColor Green
+}
