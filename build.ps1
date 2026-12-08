@@ -77,7 +77,7 @@ foreach ($d in @("data", "videos", "webview2-profile")) {
   $p = Join-Path $AppDist $d
   if (Test-Path $p) { Remove-Item -Recurse -Force $p }
 }
-$ZipOut = Join-Path $Root "dist\聚水潭售后收货助手-Portable-v$Version.zip"
+$ZipOut = Join-Path $Root "dist\AfterSaleAssistant-Portable-v$Version.zip"
 if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }
 Compress-Archive -Path "$AppDist\*" -DestinationPath $ZipOut -Force
 Write-Host "==> 便携包已生成：$ZipOut" -ForegroundColor Green

@@ -20,7 +20,7 @@
   #define AppVersion "1.0.0"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "聚水潭售后收货助手-Setup-v" + AppVersion
+  #define OutputBaseFilename "AfterSaleAssistant-Setup-v" + AppVersion
 #endif
 
 [Setup]
