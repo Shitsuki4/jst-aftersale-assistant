@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>售后收货助手 · 聚水潭扫码入库与视频举证</title>
+  <link rel="icon" type="image/svg+xml" href="/app-icon.svg">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<!-- ==================== 登录界面 ==================== -->
+<div id="login-view" class="login-wrap">
+  <div class="login-card">
+    <div class="login-brand">
+      <img src="/app-icon.svg" alt="收货助手">
+      <div class="login-logo">聚水潭售后收货助手</div>
+      <div class="login-sub">扫码对单 · 正次品拆分入库 · 开箱视频举证</div>
+    </div>
+
+    <div class="login-tabs" id="login-tabs">
+      <button type="button" class="ltab active" data-lt="pw">账号密码</button>
+      <button type="button" class="ltab" data-lt="sms">短信验证码</button>
+      <button type="button" class="ltab" data-lt="cookie">Cookie 导入</button>
+    </div>
+
+    <!-- 账号密码 -->
+    <form id="form-pw" class="ltab-panel active" autocomplete="off">
+      <label class="field">
+        <span class="field-label">聚水潭账号 / 手机号</span>
+        <input id="lg-account" class="input" type="text" placeholder="请输入账号" spellcheck="false" required>
+      </label>
+      <div id="lg-accounts" class="lg-accounts" hidden></div>
+      <label class="field">
+        <span class="field-label">密码</span>
+        <input id="lg-password" class="input" type="password" placeholder="请输入密码" required>
+      </label>
+      <div id="lg-captcha-row" class="field" hidden>
+        <span class="field-label">图形验证码</span>
+        <div class="captcha-box">
+          <input id="lg-captcha" class="input" type="text" placeholder="输入右侧字符" maxlength="8">
+          <img id="lg-captcha-img" alt="验证码" title="点击刷新验证码">
+        </div>
+      </div>
+      <button id="btn-pw-submit" class="btn btn-primary btn-block btn-lg" type="submit">登 录</button>
+    </form>
+
+    <!-- 短信验证码 -->
+    <form id="form-sms" class="ltab-panel" autocomplete="off">
+      <label class="field">
+        <span class="field-label">已绑定手机号</span>
+        <input id="sm-mobile" class="input" type="tel" placeholder="请输入手机号" required>
+      </label>
+      <div id="sm-suffix-row" class="field" hidden>
+        <span class="field-label">手机尾号（后两位）</span>
+        <input id="sm-suffix" class="input" type="text" maxlength="2" placeholder="输入手机号后两位">
+      </div>
+      <div class="field">
+        <span class="field-label">短信验证码</span>
+        <div class="captcha-box">
+          <input id="sm-code" class="input" type="text" maxlength="6" placeholder="6 位验证码">
+          <button id="btn-sms-send" class="btn" type="button">获取验证码</button>
+        </div>
+      </div>
+      <button id="btn-sms-submit" class="btn btn-primary btn-block btn-lg" type="submit">验证码登录</button>
+    </form>
+
+    <!-- Cookie 导入（应对滑块/二次验证） -->
+    <form id="form-cookie" class="ltab-panel" autocomplete="off">
+      <label class="field">
+        <span class="field-label">浏览器 Cookie（遇到滑块验证时备用）</span>
+        <textarea id="ck-raw" class="textarea mono" rows="4" placeholder="在已登录的聚水潭浏览器按 F12 → Network 复制任意 api.erp321.com 请求的 Cookie 头粘贴到此处"></textarea>
+      </label>
+      <button id="btn-ck-submit" class="btn btn-primary btn-block btn-lg" type="submit">验证并登录</button>
+    </form>
+
+    <div class="login-memory">
+      <label><input id="lg-remember" type="checkbox" checked>记住账号</label>
+      <label><input id="lg-keep" type="checkbox" checked>保持登录（本机加密）</label>
+    </div>
+    <p class="login-note">仅在受信任电脑勾选「保持登录」：通过 Windows DPAPI 加密保存会话，最长 30 天，不保存密码，退出即清除。</p>
+    <div id="lg-tip" class="login-tip" role="status"></div>
+  </div>
+</div>
+
+<!-- ==================== 主工作台 ==================== -->
+<div id="app-shell" class="app-shell" hidden>
+  <!-- 左侧深色侧栏 -->
+  <aside class="sidebar">
+    <div class="side-brand">
+      <img src="/app-icon.svg" alt="">
+      <div><b>售后收货助手</b><small>聚水潭扫码入库</small></div>
+    </div>
+    <nav class="side-nav">
+      <div class="side-group">收货作业</div>
+      <button class="tab active" data-tab="receive">📦 售后扫码收货</button>
+      <div class="side-group">举证与单据</div>
+      <button class="tab" data-tab="videos">🎥 录像回看库</button>
+      <button class="tab" data-tab="cmdcodes">⚡ 指令码入库</button>
+      <button class="tab" data-tab="records">📋 收货记录与导出</button>
+      <div class="side-group">系统</div>
+      <button class="tab" data-tab="settings">⚙️ 摄像头与设置</button>
+    </nav>
+
+    <div class="side-foot">
+      <div class="side-foot-title">
+        <span id="side-rec-dot" class="rec-dot"></span>
+        <span id="side-rec-title">视频举证 · 未启动</span>
+      </div>
+      <div id="side-rec-sub" class="side-foot-sub">点击下方开启摄像头，扫描单号将自动录像并叠字</div>
+      <button id="btn-side-stop-rec" class="btn btn-danger-solid btn-sm btn-block" type="button" hidden>■ 手动停止并保存录像</button>
+      <div class="side-foot-acts">
+        <button id="btn-toggle-dock" class="side-btn" type="button">监控浮窗</button>
+        <button id="btn-goto-settings" class="side-btn" type="button">视频设置</button>
+      </div>
+    </div>
+  </aside>
+
+  <div class="shell-main">
+    <!-- 顶栏 -->
+    <header class="topbar">
+      <div class="crumb" id="crumb">收货作业 / <b>售后扫码收货</b></div>
+      <div class="topbar-stats">
+        <span id="top-stat-cnt" class="badge badge-primary">今日 0 单</span>
+        <span id="top-stat-good" class="badge badge-ok">正品 0</span>
+        <span id="top-stat-defect" class="badge badge-danger">次品 0</span>
+        <button id="btn-top-stop-rec" class="btn btn-danger-solid btn-sm top-rec-btn" type="button" hidden title="点击手动终止当前录像并保存到录像库">
+          <span class="rec-dot rec" style="background:#fff"></span>
+          <span>录制中 <span id="top-rec-timer" class="mono">00:00</span> · 停止录像</span>
+        </button>
+      </div>
+      <div class="topbar-right">
+        <span id="who-chip" class="who"></span>
+        <button id="btn-logout" class="btn btn-ghost btn-sm" type="button">退出登录</button>
+      </div>
+    </header>
+
+    <main>
+      <!-- ========== 1. 售后扫码收货 ========== -->
+      <section class="view active" data-view="receive">
+        <!-- 收货商家切换栏 -->
+        <div class="card merchant-bar">
+          <label>
+            收货商家 / 货主
+            <select id="owner-select" class="select"></select>
+          </label>
+          <button id="btn-refresh-partners" class="btn btn-ghost btn-sm" type="button">↻ 刷新商家</button>
+          <label>
+            问题类型
+            <select id="question-select" class="select select-sm">
+              <option value="">默认（不指定）</option>
+            </select>
+          </label>
+          <span id="merchant-hint" class="card-hd-note">选「所有商家」可跨货主匹配原单；无信息件入库请指定具体货主</span>
+        </div>
+
+        <!-- 扫码区 + 今日计数卡 -->
+        <div class="work-top">
+          <div class="card scan-card">
+            <div class="scan-top">
+              <button class="mode-btn active" id="mode-tracking" data-mode="tracking" type="button">快递单号 <kbd>F1</kbd></button>
+              <button class="mode-btn" id="mode-sku" data-mode="sku" type="button">商品条码 / SKU <kbd>F2</kbd></button>
+              <button class="btn btn-secondary btn-sm" id="btn-open-picker" type="button">🔍 搜索选品 <kbd>F3</kbd></button>
+              <button class="btn btn-danger btn-sm" id="btn-reset-current" type="button" title="扫错快递单号或误扫商品时一键重置（未入库）">↺ 重置本单 <kbd>Esc</kbd></button>
+              <span id="cur-tracking-pill" class="pill mono" style="margin-left:auto">当前单号：—</span>
+            </div>
+            <div class="scan-input-wrap">
+              <span id="scan-mode-tag" class="scan-mode-tag tracking">快递单号</span>
+              <input id="scan-input" class="input input-scan focus-tracking" placeholder="请扫描或输入快递单号后按回车（自动查询原单并启动录像）" autocomplete="off" spellcheck="false">
+            </div>
+            <div id="scan-flash" class="flash"></div>
+          </div>
+
+          <div class="card summary-card">
+            <div style="font-size:13px;font-weight:700;color:var(--c-text-2)">当前包裹入库汇总</div>
+            <div class="sum-grid">
+              <div class="sum-box"><span>SKU 种类</span><b id="cur-sku-cnt" class="c-primary">0</b></div>
+              <div class="sum-box"><span>合计件数</span><b id="cur-total-cnt">0</b></div>
+              <div class="sum-box"><span>正品入库</span><b id="cur-good-cnt" class="c-ok">0</b></div>
+              <div class="sum-box"><span>次品入库</span><b id="cur-defect-cnt" class="c-danger">0</b></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 原单 / 无信息件状态横幅 -->
+        <div id="order-banner" class="order-banner" hidden></div>
+
+        <!-- 商品明细表（多 SKU + 正品/次品独立调整） -->
+        <div class="card">
+          <div class="card-hd">
+            <span>收货商品明细</span>
+            <span id="item-list-count" class="pill">0</span>
+            <span class="card-hd-note">支持多品、每个 SKU 分别填写「正品数」与「次品数」（次品 &gt; 0 时聚水潭会自动拆分正/次品入库单）</span>
+          </div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead>
+                <tr>
+                  <th style="width:34%">商品信息 / SKU / 规格</th>
+                  <th style="width:11%">原单数</th>
+                  <th style="width:18%">正品入库数</th>
+                  <th style="width:18%">次品入库数</th>
+                  <th style="width:9%">小计</th>
+                  <th style="width:10%">操作</th>
+                </tr>
+              </thead>
+              <tbody id="items-tbody"></tbody>
+            </table>
+          </div>
+          <div id="items-empty" class="empty">请先扫描快递单号（F1）；无信息件可切换 F2 扫码添加 SKU 或点击「搜索选品」批量加入</div>
+
+          <div class="submit-bar">
+            <input id="remark-input" class="input" placeholder="收货备注（选填）">
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--c-text-2);cursor:pointer">
+              <input id="chk-allow-repeat" type="checkbox" style="accent-color:var(--c-primary)">允许重复快递单号
+            </label>
+            <div class="right">
+              <button id="btn-reset-bottom" class="btn btn-danger" type="button" title="清空当前误扫单号和商品，放弃未入库录像">↺ 重置本单</button>
+              <button id="btn-snap-photo" class="btn btn-secondary" type="button">📸 拍照存证</button>
+              <button id="btn-save-goods" class="btn btn-primary btn-lg" type="button">✓ 确认收货入库 <kbd>Ctrl+Enter</kbd></button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== 2. 录像回看库 ========== -->
+      <section class="view" data-view="videos">
+        <div class="card">
+          <div class="card-hd">
+            <span>开箱视频举证库</span>
+            <span id="video-disk-badge" class="badge">磁盘剩余：—</span>
+            <div class="row" style="margin-left:auto">
+              <input id="vq-keyword" class="input" style="width:260px" placeholder="按快递单号 / 商家 / SKU 搜索">
+              <button id="btn-vq-search" class="btn btn-primary btn-sm" type="button">查询</button>
+              <button id="btn-open-video-dir" class="btn btn-ghost btn-sm" type="button">📂 打开录像目录</button>
+            </div>
+          </div>
+
+          <div class="video-layout">
+            <div class="table-wrap" style="max-height:560px">
+              <table class="tbl">
+                <thead>
+                  <tr>
+                    <th>录制时间</th>
+                    <th>快递单号</th>
+                    <th>商家 / SKU 摘要</th>
+                    <th>时长 / 大小</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="videos-tbody"></tbody>
+              </table>
+              <div id="videos-empty" class="empty" hidden>暂无录像记录</div>
+            </div>
+
+            <div class="card player-box" style="margin:0">
+              <div class="card-hd" id="player-title">点击左侧录像进行回放</div>
+              <video id="video-player" controls playsinline></video>
+              <div id="player-meta" class="sku-sub" style="margin-top:8px"></div>
+              <div id="photos-wrap" style="margin-top:16px">
+                <div style="font-size:13px;font-weight:700;margin-bottom:6px">同条件抓拍照片</div>
+                <div id="photos-grid" class="photo-grid"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== 2.5 指令码入库配置 ========== -->
+      <section class="view" data-view="cmdcodes">
+        <div class="card">
+          <div class="card-hd">
+            <span id="cmd-form-title">新建指令码入库规则</span>
+            <span class="card-hd-note">在「售后扫码收货」中扫完快递单号后，直接扫自定义指令条码（如 RK-001），自动按固定的 [编码 × 数量] 填入或直接入库</span>
+          </div>
+          <input id="cmd-edit-id" type="hidden" value="0">
+          <div class="row" style="margin-bottom:12px">
+            <label class="field" style="width:200px;margin:0">
+              <span class="field-label">指令条码（如 RK-001）*</span>
+              <input id="cmd-code" class="input mono" placeholder="RK-001" autocomplete="off">
+            </label>
+            <label class="field" style="flex:1;min-width:180px;margin:0">
+              <span class="field-label">规则名称 / 说明</span>
+              <input id="cmd-name" class="input" placeholder="例如：测试套装A / 常退单品×2" autocomplete="off">
+            </label>
+            <label class="field" style="width:240px;margin:0">
+              <span class="field-label">适用收货商家</span>
+              <select id="cmd-owner" class="select">
+                <option value="0">通用（跟随当前所选商家）</option>
+              </select>
+            </label>
+          </div>
+
+          <div style="margin-bottom:12px">
+            <div class="row" style="margin-bottom:10px">
+              <span class="field-label" style="margin:0">固定入库商品列表（支持多品 + 正品/次品独立设置）</span>
+              <input id="cmd-quick-code" class="input mono" style="width:240px;height:34px" placeholder="扫 69 码或输 SKU 回车添加" autocomplete="off">
+              <button id="btn-cmd-quick-add" class="btn btn-sm" type="button">+ 按码添加</button>
+              <button id="btn-cmd-open-picker" class="btn btn-primary btn-sm" type="button">🔍 搜索并添加商品</button>
+            </div>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead>
+                  <tr>
+                    <th style="width:36%">商品信息 / SKU / 规格</th>
+                    <th style="width:22%">正品入库数</th>
+                    <th style="width:22%">次品入库数</th>
+                    <th style="width:10%">小计</th>
+                    <th style="width:10%">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="cmd-items-tbody"></tbody>
+              </table>
+              <div id="cmd-items-empty" class="empty">尚未添加商品，请点击「🔍 搜索并添加商品」或在上方扫描 69 码 / 输入 SKU 添加</div>
+            </div>
+          </div>
+
+          <div class="row" style="padding-top:10px;border-top:1px solid var(--c-line)">
+            <label style="display:flex;align-items:center;gap:6px;font-size:13.5px;cursor:pointer">
+              <input id="cmd-auto-save" type="checkbox" style="width:16px;height:16px;accent-color:var(--c-primary)">
+              <b>扫到指令码后自动提交入库</b>（无需再点入库按钮）
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:13.5px;cursor:pointer;margin-left:14px">
+              <input id="cmd-enabled" type="checkbox" checked style="width:16px;height:16px;accent-color:var(--c-primary)">
+              启用此指令码
+            </label>
+            <div style="margin-left:auto;display:flex;gap:8px">
+              <button id="btn-cmd-cancel" class="btn btn-ghost" type="button" hidden>取消编辑</button>
+              <button id="btn-cmd-save" class="btn btn-primary" type="button">保存指令码规则</button>
+            </div>
+          </div>
+          <div id="cmd-tip" class="sku-sub" style="margin-top:8px"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <span>已配置的指令码</span>
+            <span id="cmd-count" class="pill">0</span>
+            <button id="btn-cmd-print-all" class="btn btn-secondary btn-sm" type="button" style="margin-left:auto">🖨 打印全部启用指令条码</button>
+          </div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead>
+                <tr>
+                  <th style="width:180px">指令条码（可扫码）</th>
+                  <th>规则名称 / 适用商家</th>
+                  <th>固定 [编码 × 数量]</th>
+                  <th style="width:120px">触发模式</th>
+                  <th style="width:160px">操作</th>
+                </tr>
+              </thead>
+              <tbody id="cmd-tbody"></tbody>
+            </table>
+            <div id="cmd-empty" class="empty" hidden>暂无指令码规则，请在上方新建（例如 RK-001 → test0 × 2）</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== 3. 收货记录与导出 ========== -->
+      <section class="view" data-view="records">
+        <div class="card">
+          <div class="card-hd">
+            <span>本地售后收货流水</span>
+            <div class="row" style="margin-left:auto">
+              <input id="rq-keyword" class="input" style="width:220px" placeholder="单号 / SKU / 商家 / 售后单号">
+              <input id="rq-from" class="input" type="date" style="width:145px">
+              <span style="color:var(--c-text-3)">至</span>
+              <input id="rq-to" class="input" type="date" style="width:145px">
+              <button id="btn-rq-search" class="btn btn-primary btn-sm" type="button">查询</button>
+              <button id="btn-rq-export" class="btn btn-ok btn-sm" type="button">⬇ 导出 Excel (CSV)</button>
+            </div>
+          </div>
+          <div class="table-wrap" style="max-height:600px">
+            <table class="tbl">
+              <thead>
+                <tr>
+                  <th>收货时间</th>
+                  <th>收货商家</th>
+                  <th>快递单号</th>
+                  <th>类型 / 原单</th>
+                  <th>入库商品明细（正/次）</th>
+                  <th>售后单 / 入库单</th>
+                  <th>录像</th>
+                </tr>
+              </thead>
+              <tbody id="records-tbody"></tbody>
+            </table>
+            <div id="records-empty" class="empty" hidden>暂无收货记录</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== 4. 摄像头与录像设置 ========== -->
+      <section class="view" data-view="settings">
+        <div class="settings-grid">
+          <div class="card">
+            <div class="card-hd">摄像头与画质配置</div>
+            <label class="field">
+              <span class="field-label">摄像头设备</span>
+              <div class="row">
+                <select id="set-camera" class="select" style="flex:1"></select>
+                <button id="btn-enum-cams" class="btn btn-sm" type="button">刷新设备</button>
+              </div>
+            </label>
+            <div class="row" style="margin-bottom:14px">
+              <label class="field" style="flex:1;margin:0">
+                <span class="field-label">分辨率</span>
+                <select id="set-res" class="select">
+                  <option value="1280x720">1280 × 720 (720P 推荐)</option>
+                  <option value="1920x1080">1920 × 1080 (1080P 高清)</option>
+                  <option value="640x480">640 × 480 (流畅省空间)</option>
+                </select>
+              </label>
+              <label class="field" style="width:120px;margin:0">
+                <span class="field-label">帧率 (FPS)</span>
+                <select id="set-fps" class="select">
+                  <option value="15">15 fps</option>
+                  <option value="24">24 fps</option>
+                  <option value="30">30 fps</option>
+                </select>
+              </label>
+            </div>
+            <div class="row" style="margin-bottom:14px">
+              <label class="field" style="flex:1;margin:0">
+                <span class="field-label">画面旋转</span>
+                <select id="set-rot" class="select">
+                  <option value="0">0°（不旋转）</option>
+                  <option value="90">90°</option>
+                  <option value="180">180°</option>
+                  <option value="270">270°</option>
+                </select>
+              </label>
+              <label class="field" style="width:160px;margin:0">
+                <span class="field-label">磁盘预警阈值 (GB)</span>
+                <input id="set-disk-warn" class="input" type="number" min="1" max="500" value="10">
+              </label>
+            </div>
+            <div class="check-list">
+              <label><input id="set-mirror" type="checkbox">水平镜像翻转</label>
+              <label><input id="set-auto-rec" type="checkbox">扫描快递单号时自动开始录像（换单自动保存上一段）</label>
+              <label><input id="set-auto-stop" type="checkbox">确认入库成功后自动停止并保存录像</label>
+              <label><input id="set-show-preview" type="checkbox">登录后自动显示悬浮监控预览窗</label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-hd">录像实时叠字水印与提示音</div>
+            <div class="check-list" style="margin-bottom:16px">
+              <label><input id="set-ov-time" type="checkbox">叠加实时日期时间（精确到秒）</label>
+              <label><input id="set-ov-tracking" type="checkbox">叠加当前快递单号</label>
+              <label><input id="set-ov-owner" type="checkbox">叠加当前收货商家名称</label>
+              <label><input id="set-ov-order" type="checkbox">叠加匹配到的原单号 / 售后类型</label>
+              <label><input id="set-ov-sku" type="checkbox">叠加最新扫码商品 SKU 与正/次品数</label>
+            </div>
+            <div class="check-list" style="margin-bottom:16px;padding-top:12px;border-top:1px solid var(--c-line)">
+              <label><input id="set-sound" type="checkbox">开启扫码 / 录像 / 入库提示音</label>
+              <label>提示音音量：<input id="set-volume" type="range" min="0" max="100" value="70" style="width:160px"><span id="set-volume-val" class="mono">70%</span></label>
+            </div>
+            <div class="row">
+              <button id="btn-save-settings" class="btn btn-primary" type="button">保存设置并应用</button>
+              <button id="btn-test-cam" class="btn btn-secondary" type="button">开启/重连摄像头</button>
+            </div>
+            <div id="settings-tip" class="sku-sub" style="margin-top:10px"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <span>本机运行组件与环境状态</span>
+            <button id="btn-refresh-env" class="btn btn-ghost btn-sm" type="button" style="margin-left:auto">↻ 重新检测</button>
+          </div>
+          <div id="env-status-box" class="sku-sub" style="line-height:2">正在检测本机组件...</div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<!-- ==================== 可拖动悬浮监控预览窗 ==================== -->
+<div id="cam-dock" class="cam-dock" hidden>
+  <div id="cam-dock-hd" class="cam-hd">
+    <span id="dock-rec-dot" class="rec-dot"></span>
+    <b id="dock-title">摄像头监控 · 未启动</b>
+    <span id="dock-timer" class="cam-timer"></span>
+    <button id="btn-dock-min" class="cam-hd-btn" type="button" title="折叠/展开">─</button>
+    <button id="btn-dock-close" class="cam-hd-btn" type="button" title="隐藏浮窗">✕</button>
+  </div>
+  <div class="cam-body">
+    <div class="cam-stage">
+      <canvas id="cam-canvas" width="1280" height="720"></canvas>
+      <div id="cam-placeholder" class="cam-placeholder">
+        <div>摄像头尚未开启</div>
+        <button id="btn-cam-start-inline" class="btn btn-primary btn-sm" type="button">开启摄像头预览</button>
+      </div>
+    </div>
+    <div class="cam-controls">
+      <button id="btn-cam-rec" class="btn btn-primary btn-sm" type="button">● 开始录像</button>
+      <button id="btn-cam-stop" class="btn btn-danger-solid btn-sm" type="button" hidden>■ 停止保存</button>
+      <button id="btn-cam-snap" class="btn btn-sm" type="button">📸 抓拍</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== 搜索选品 / 多候选商品弹窗 ==================== -->
+<dialog id="sku-modal" class="modal">
+  <div class="modal-hd">
+    <span id="sku-modal-title">搜索并添加商品（当前商家）</span>
+    <button id="btn-sku-modal-close" class="btn btn-ghost btn-sm" type="button">✕ 关闭</button>
+  </div>
+  <div class="modal-bd">
+    <div class="row" style="margin-bottom:12px">
+      <input id="sku-search-input" class="input" style="flex:1" placeholder="输入 SKU 编码 / 商品名称 / 条码 按回车搜索">
+      <button id="btn-sku-search" class="btn btn-primary" type="button">搜索</button>
+    </div>
+    <div class="table-wrap" style="max-height:46vh">
+      <table class="tbl">
+        <thead>
+          <tr>
+            <th style="width:44px">选</th>
+            <th>SKU 编码</th>
+            <th>商品名称</th>
+            <th>规格</th>
+            <th>条码</th>
+          </tr>
+        </thead>
+        <tbody id="sku-modal-tbody"></tbody>
+      </table>
+    </div>
+    <div id="sku-modal-empty" class="empty" hidden>未找到商品</div>
+  </div>
+  <div class="modal-ft">
+    <span id="sku-modal-selected" class="sku-sub" style="margin-right:auto">已勾选 0 个商品</span>
+    <button id="btn-sku-modal-cancel" class="btn btn-ghost" type="button">取消</button>
+    <button id="btn-sku-modal-add" class="btn btn-primary" type="button">加入当前收货单</button>
+  </div>
+</dialog>
+
+<script src="/camera.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
