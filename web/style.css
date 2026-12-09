@@ -194,7 +194,7 @@ main{padding:16px 22px 28px;min-width:0}
 .submit-bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding-top:14px;margin-top:14px;border-top:1px solid var(--c-line)}
 .submit-bar .input{max-width:260px}
 .submit-bar .select{width:auto;min-width:190px}
-.submit-bar .right{margin-left:auto;display:flex;align-items:center;gap:10px}
+.submit-bar .right{margin-left:auto;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:10px}
 
 /* ================= 可拖动悬浮摄像头监控窗 ================= */
 .cam-dock{position:fixed;right:20px;bottom:20px;width:360px;background:#111322;color:#fff;border-radius:14px;

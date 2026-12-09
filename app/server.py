@@ -195,6 +195,7 @@ class Handler(BaseHTTPRequestHandler):
             keyword=query.get("keyword", ""),
             date_from=query.get("from", ""),
             date_to=query.get("to", ""),
+            record_type=query.get("record_type", ""),
         )
         with tempfile.TemporaryFile() as data:
             with io.TextIOWrapper(data, encoding="utf-8-sig", newline="") as table, closing(rows):
@@ -206,6 +207,10 @@ class Handler(BaseHTTPRequestHandler):
                     "售后单号", "入库单号", "问题类型", "备注", "关联录像ID",
                 ])
                 for receipt in rows:
+                    empty_parcel = receipt["is_empty_parcel"]
+                    order_label = "有信息件" if receipt["is_info_order"] else "无信息件"
+                    if empty_parcel:
+                        order_label = "空包（仅登记）"
                     as_ids = ",".join(str(x) for x in receipt["as_ids"])
                     io_ids = ",".join(str(x) for x in receipt["io_ids"])
                     for item in receipt["items"] or [{}]:
@@ -213,8 +218,8 @@ class Handler(BaseHTTPRequestHandler):
                         defective = int(item.get("defectiveQty") or 0)
                         writer.writerow([
                             receipt["created_at"], receipt["operator"], receipt["owner_name"],
-                            receipt["owner_co_id"], receipt["tracking_no"],
-                            "有信息件" if receipt["is_info_order"] else "无信息件",
+                            "" if empty_parcel and receipt["owner_co_id"] == 2147483647 else receipt["owner_co_id"],
+                            receipt["tracking_no"], order_label,
                             receipt["order_oid"] or "", receipt["order_soid"], receipt["order_type"], receipt["lc_name"],
                             item.get("skuId", ""), item.get("name", ""), item.get("propertiesValue") or "",
                             good, defective, good + defective, as_ids, io_ids, receipt["question_type"],
@@ -359,6 +364,7 @@ class Handler(BaseHTTPRequestHandler):
                     date_from=q.get("from", ""),
                     date_to=q.get("to", ""),
                     limit=int(q.get("limit") or 200),
+                    record_type=q.get("record_type", ""),
                 )
                 self._ok(rows=rows, stats=STORE.today_stats())
                 return
@@ -620,6 +626,49 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 items = CLIENT.query_skus_detail(owner, sku_ids)
                 self._ok(items=items)
+                return
+
+            if path == "/api/empty-parcels":
+                tracking_no = (body.get("tracking_no") or "").strip()
+                owner_id = body.get("owner_co_id")
+                owner_name = (body.get("owner_name") or "").strip()
+                photo_ids = body.get("photo_ids", [])
+                video_id = body.get("video_id")
+                if not tracking_no:
+                    self._err("请先扫描快递单号")
+                    return
+                if type(owner_id) is not int or not 0 < owner_id <= 2**63 - 1:
+                    self._err("请选择收货商家，或选择「所有商家」登记为货主待确认")
+                    return
+                if (
+                    not isinstance(photo_ids, list)
+                    or any(type(pid) is not int or not 0 < pid <= 2**63 - 1 for pid in photo_ids)
+                    or (video_id is not None and (type(video_id) is not int or not 0 < video_id <= 2**63 - 1))
+                ):
+                    self._err("举证编号无效")
+                    return
+
+                order_meta = body.get("order_meta") or {}
+                record = {
+                    "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "operator": CLIENT.uname or CLIENT.uid,
+                    "owner_co_id": owner_id,
+                    "owner_name": "货主待确认" if owner_id == 2147483647 else owner_name,
+                    "evidence_owner_name": owner_name,
+                    "tracking_no": tracking_no,
+                    "is_info_order": bool(body.get("is_info_order")),
+                    "order_oid": int(order_meta.get("oId") or 0),
+                    "order_soid": order_meta.get("soId") or "",
+                    "order_type": order_meta.get("type") or "",
+                    "lc_name": order_meta.get("lcName") or "",
+                    "remark": (body.get("remark") or "").strip(),
+                    "video_id": video_id,
+                }
+                receipt_id, existing, linked = STORE.register_empty_parcel(record, sorted(set(photo_ids)))
+                self._ok(
+                    receipt_id=receipt_id, existing=existing,
+                    warning="" if linked else "部分举证未能关联，请在录像库按快递单号核对",
+                )
                 return
 
             if path == "/api/scan/save":

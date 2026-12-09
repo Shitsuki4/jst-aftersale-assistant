@@ -217,6 +217,7 @@
             <div class="right">
               <button id="btn-reset-bottom" class="btn btn-danger" type="button" title="清空当前误扫单号和商品，放弃未入库录像">↺ 重置本单</button>
               <button id="btn-snap-photo" class="btn btn-secondary" type="button">📸 拍照存证</button>
+              <button id="btn-empty-parcel" class="btn btn-secondary" type="button">登记空包（仅本地）</button>
               <button id="btn-save-goods" class="btn btn-primary btn-lg" type="button">✓ 确认收货入库 <kbd>Ctrl+Enter</kbd></button>
             </div>
           </div>
@@ -360,9 +361,14 @@
       <section class="view" data-view="records">
         <div class="card">
           <div class="card-hd">
-            <span>本地售后收货流水</span>
+            <span>本地售后记录</span>
             <div class="row" style="margin-left:auto">
-              <input id="rq-keyword" class="input" style="width:220px" placeholder="单号 / SKU / 商家 / 售后单号">
+              <input id="rq-keyword" class="input" style="width:220px" placeholder="单号 / SKU / 商家 / 备注">
+              <select id="rq-type" class="select" aria-label="记录类型">
+                <option value="all">全部记录</option>
+                <option value="received">已收货</option>
+                <option value="empty_parcel">空包（仅登记）</option>
+              </select>
               <input id="rq-from" class="input" type="date" style="width:145px">
               <span style="color:var(--c-text-3)">至</span>
               <input id="rq-to" class="input" type="date" style="width:145px">
@@ -374,18 +380,18 @@
             <table class="tbl">
               <thead>
                 <tr>
-                  <th>收货时间</th>
+                  <th>记录时间</th>
                   <th>收货商家</th>
                   <th>快递单号</th>
                   <th>类型 / 原单</th>
-                  <th>入库商品明细（正/次）</th>
+                  <th>入库商品（正/次） / 备注</th>
                   <th>售后单 / 入库单</th>
-                  <th>录像</th>
+                  <th>举证</th>
                 </tr>
               </thead>
               <tbody id="records-tbody"></tbody>
             </table>
-            <div id="records-empty" class="empty" hidden>暂无收货记录</div>
+            <div id="records-empty" class="empty" hidden>暂无符合条件的记录</div>
           </div>
         </div>
       </section>

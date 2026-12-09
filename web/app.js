@@ -17,6 +17,7 @@
     lookupPending: false,
     lookupOwnerCoId: null,
     parcelVideoId: null,
+    parcelPhotoIds: [],
     saveOutcomeUnknown: false,
     sessionVersion: 0,
     ownerMetaVersion: 0,
@@ -345,6 +346,7 @@
     } else if (finishPrevious && keepNoInfo) {
       invalidateParcelWork();
       S.parcelVideoId = null;
+      S.parcelPhotoIds = [];
       const version = S.parcelVersion;
       setLookupPending(true);
       evidenceTask = (async () => {
@@ -400,6 +402,7 @@
 
   function updateParcelControls() {
     $("btn-save-goods").disabled = S.parcelBusy || S.lookupPending || S.saveOutcomeUnknown;
+    $("btn-empty-parcel").disabled = $("btn-save-goods").disabled;
     for (const id of ["owner-select", "btn-refresh-partners", "btn-reset-current", "btn-reset-bottom", "btn-logout"]) {
       $(id).disabled = S.parcelBusy;
     }
@@ -435,6 +438,7 @@
     S.orderMeta = null;
     S.items = [];
     S.parcelVideoId = null;
+    S.parcelPhotoIds = [];
     $("cur-tracking-pill").textContent = "当前单号：—";
     $("order-banner").hidden = true;
     $("remark-input").value = "";
@@ -652,6 +656,7 @@
       const warning = await stoppedPrevious;
       if (version !== S.parcelVersion) return;
       clearCurrentParcel(true);
+      $("scan-input").value = trackingNo;
       setScanMode("tracking");
       CamHub.beep("err");
       flash([err.message || "查询快递单号出错", warning].filter(Boolean).join(" ｜ "), "err");
@@ -1196,6 +1201,70 @@
     }
   }
 
+  async function registerEmptyParcel() {
+    if (S.parcelBusy || S.lookupPending || S.saveOutcomeUnknown) return;
+    const trackingNo = S.trackingNo || (S.scanMode === "tracking" ? $("scan-input").value.trim() : "");
+    if (!trackingNo) return flash("请先扫描或输入快递单号", "warn");
+    if (S.ownerCoId <= 0) return flash("请选择收货商家，或选择「所有商家」登记为货主待确认", "warn");
+    const owner = S.ownerCoId === 2147483647 ? "货主待确认" : S.ownerName;
+    if (!confirm(`确认将快递单号 ${trackingNo}（${owner}）登记为空包？本次只保存本地记录，不提交聚水潭入库。`)) return;
+
+    setParcelBusy(true);
+    const sessionVersion = S.sessionVersion;
+    const payload = {
+      ...currentVideoMeta(),
+      tracking_no: trackingNo,
+      is_info_order: S.isInfoOrder,
+      order_meta: S.orderMeta,
+      remark: $("remark-input").value.trim(),
+    };
+    const warnings = [];
+    try {
+      await queueRecording(async () => {
+        const activeVid = CamHub.activeVideoId(payload);
+        if (!activeVid) return;
+        try {
+          await CamHub.stopRecording({ video_id: activeVid, sku_summary: "空包（仅登记）" });
+        } catch (err) {
+          warnings.push(`录像收尾失败：${err.message}`);
+        } finally {
+          if (sessionVersion === S.sessionVersion) S.parcelVideoId = activeVid;
+        }
+      });
+      if (sessionVersion !== S.sessionVersion) return;
+      const res = await api("/api/empty-parcels", { ...payload, photo_ids: S.parcelPhotoIds, video_id: S.parcelVideoId });
+      if (sessionVersion !== S.sessionVersion) return;
+      if (!res.ok) throw new Error(res.msg || "空包登记失败");
+      if (res.warning) warnings.push(res.warning);
+      const message = res.existing ? "该单已有本地空包记录" : "空包已登记到本地";
+      clearCurrentParcel(true);
+      setScanMode("tracking");
+      CamHub.beep(warnings.length ? "warn" : "saved");
+      flash([`${message}（${payload.tracking_no}），未提交入库`, ...warnings].join(" ｜ "), warnings.length ? "warn" : "ok");
+    } catch (err) {
+      if (sessionVersion === S.sessionVersion) flash([err.message || "空包登记失败", ...warnings].join(" ｜ "), "err");
+    } finally {
+      setParcelBusy(false);
+    }
+  }
+
+  async function captureEvidencePhoto() {
+    if (S.parcelBusy || S.lookupPending) return;
+    const version = S.parcelVersion;
+    const trackingNo = S.trackingNo;
+    try {
+      await queueRecording(async () => {
+        if (version !== S.parcelVersion) return;
+        const photo = await CamHub.capturePhoto();
+        if (version !== S.parcelVersion) return;
+        if (trackingNo) S.parcelPhotoIds.push(photo.id);
+        flash(`📸 拍照存证已保存：${photo.rel_path}`, "ok");
+      });
+    } catch (err) {
+      if (version === S.parcelVersion) flash(err.message, "warn");
+    }
+  }
+
   // ==================== 统计 / 记录 / 录像库 / 设置 ====================
   function updateTodayStats(st) {
     if (!st) return;
@@ -1211,13 +1280,19 @@
     } catch {}
   }
 
+  function recordFilters() {
+    return new URLSearchParams({
+      keyword: $("rq-keyword").value.trim(),
+      from: $("rq-from").value,
+      to: $("rq-to").value,
+      record_type: $("rq-type").value,
+    }).toString();
+  }
+
   async function loadRecords() {
-    const kw = $("rq-keyword").value.trim();
-    const f = $("rq-from").value;
-    const t = $("rq-to").value;
-    const q = new URLSearchParams({ keyword: kw, from: f, to: t, limit: "300" });
-    const res = await api(`/api/receipts?${q}`);
-    if (!res.ok) return;
+    const filters = recordFilters();
+    const res = await api(`/api/receipts?${filters}&limit=300`);
+    if (!res.ok || filters !== recordFilters()) return;
     updateTodayStats(res.stats);
     const rows = res.rows || [];
     const tbody = $("records-tbody");
@@ -1234,22 +1309,27 @@
           .join("");
         const vBtn = r.video_id
           ? `<button type="button" class="btn btn-secondary btn-sm" data-play-vid="${r.video_id}">▶ 回放</button>`
-          : `<span style="color:var(--c-text-3)">—</span>`;
+          : "";
+        const photoLinks = (r.photo_ids || []).map((id, index) =>
+          `<a class="btn btn-secondary btn-sm" target="_blank" rel="noopener" href="/api/photos/file?id=${id}">照片 ${index + 1}</a>`
+        ).join(" ");
+        const recordLabel = r.is_empty_parcel ? "空包（仅登记）" : (r.is_info_order ? "有信息件" : "无信息件");
+        const orderNo = r.order_soid || r.order_oid;
+        const orderIds = r.is_empty_parcel ? "—" : `
+          <div>售后: ${esc((r.as_ids || []).join(","))}</div>
+          <div>入库: ${esc((r.io_ids || []).join(","))}</div>`;
         return `
         <tr>
           <td class="mono" style="white-space:nowrap">${esc(r.created_at)}</td>
           <td>${esc(r.owner_name || r.owner_co_id)}</td>
           <td class="mono" style="font-weight:700">${esc(r.tracking_no)}</td>
           <td>
-            <span class="badge ${r.is_info_order ? "badge-ok" : "badge-warn"}">${r.is_info_order ? "有信息件" : "无信息件"}</span>
-            ${r.order_soid ? `<div class="sku-sub mono">${esc(r.order_soid)}</div>` : ""}
+            <span class="badge ${r.is_info_order && !r.is_empty_parcel ? "badge-ok" : "badge-warn"}">${recordLabel}</span>
+            ${orderNo ? `<div class="sku-sub mono">${esc(orderNo)}</div>` : ""}
           </td>
-          <td>${itemsHtml}</td>
-          <td class="mono">
-            <div>售后: ${esc((r.as_ids || []).join(","))}</div>
-            <div class="sku-sub">入库: ${esc((r.io_ids || []).join(","))}</div>
-          </td>
-          <td>${vBtn}</td>
+          <td>${r.is_empty_parcel ? (esc(r.remark) || "—") : itemsHtml}</td>
+          <td class="mono">${orderIds}</td>
+          <td>${[vBtn, photoLinks].filter(Boolean).join(" ") || "—"}</td>
         </tr>`;
       })
       .join("");
@@ -1925,15 +2005,8 @@
     });
 
     $("btn-save-goods").addEventListener("click", saveCurrentGoods);
-    $("btn-snap-photo").addEventListener("click", async () => {
-      if (S.parcelBusy || S.lookupPending) return;
-      try {
-        const r = await CamHub.capturePhoto();
-        flash(`📸 拍照存证已保存：${r.rel_path}`, "ok");
-      } catch (err) {
-        flash(err.message, "warn");
-      }
-    });
+    $("btn-empty-parcel").addEventListener("click", registerEmptyParcel);
+    $("btn-snap-photo").addEventListener("click", captureEvidencePhoto);
 
     // 搜索选品弹窗事件
     $("btn-sku-search").addEventListener("click", () => queryPickerCatalog($("sku-search-input").value.trim()));
@@ -2096,15 +2169,7 @@
         }
       }
     });
-    $("btn-cam-snap").addEventListener("click", async () => {
-      if (S.parcelBusy || S.lookupPending) return;
-      try {
-        const r = await CamHub.capturePhoto();
-        flash(`📸 抓拍成功：${r.rel_path}`, "ok");
-      } catch (err) {
-        flash(err.message, "warn");
-      }
-    });
+    $("btn-cam-snap").addEventListener("click", captureEvidencePhoto);
 
     // 录像库事件
     $("btn-vq-search").addEventListener("click", loadVideos);
@@ -2131,14 +2196,10 @@
 
     // 记录与导出事件
     $("btn-rq-search").addEventListener("click", loadRecords);
+    $("rq-type").addEventListener("change", loadRecords);
     $("rq-keyword").addEventListener("keydown", (e) => { if (e.key === "Enter") loadRecords(); });
     $("btn-rq-export").addEventListener("click", () => {
-      const q = new URLSearchParams({
-        keyword: $("rq-keyword").value.trim(),
-        from: $("rq-from").value,
-        to: $("rq-to").value,
-      });
-      window.location.href = `/api/receipts/export?${q}`;
+      window.location.href = `/api/receipts/export?${recordFilters()}`;
     });
     $("records-tbody").addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-play-vid]");

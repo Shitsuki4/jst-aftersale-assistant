@@ -174,6 +174,66 @@ class ReceiptTests(unittest.TestCase):
         self.assertTrue(all(row["快递单号"] == "MATCH" for row in rows))
         self.assertEqual([(row["SKU编码"], row["入库总数"]) for row in rows[:2]], [("SKU-1", "3"), ("SKU-2", "1")])
 
+    def test_empty_parcel_registration_keeps_evidence_and_skips_upstream_and_stats(self):
+        clip = self.store.create_video("EMPTY-1", 7, "店铺", "WEB-1", "evidence.webm", "video/webm")
+        self.store.update_video(clip, status="saved", size_bytes=800)
+        photo = self.store.add_photo("EMPTY-1", "店铺", "evidence.png", 200, clip)
+        payload = {
+            "tracking_no": "EMPTY-1",
+            "owner_co_id": 7,
+            "owner_name": "店铺",
+            "is_info_order": True,
+            "order_meta": {"oId": 42, "soId": "WEB-1"},
+            "remark": "开箱为空",
+            "video_id": clip,
+            "photo_ids": [photo],
+            "items": [{"skuId": "DO-NOT-RECEIVE", "goodQty": 10}],
+        }
+        for existing in (False, True):
+            with self.request("/api/empty-parcels", payload) as response:
+                result = json.load(response)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["existing"], existing)
+            self.assertEqual(result["warning"], "")
+        self.client.save_goods.assert_not_called()
+        self.assertEqual(self.store.today_stats()["cnt"], 0)
+        self.assertEqual(self.store.list_receipts(), [])
+        with self.request("/api/receipts?record_type=all") as response:
+            rows = json.load(response)["rows"]
+        self.assertEqual(len(rows), 1)
+        receipt = rows[0]
+        self.assertEqual(receipt["id"], result["receipt_id"])
+        self.assertTrue(receipt["is_empty_parcel"])
+        self.assertEqual(receipt["remark"], "开箱为空")
+        self.assertEqual(receipt["order_soid"], "WEB-1")
+        self.assertEqual(receipt["video_id"], clip)
+        self.assertEqual(receipt["photo_ids"], [photo])
+        self.assertEqual(receipt["items"], [])
+        self.assertEqual(receipt["total_good"], 0)
+
+    def test_empty_parcel_can_register_unknown_owner_and_rejects_unrelated_evidence(self):
+        clip = self.store.create_video("EMPTY-2", 7, "店铺", "", "wrong.webm", "video/webm")
+        photo = self.store.add_photo("EMPTY-2", "另一店铺", "wrong.png", 200)
+        with self.request("/api/empty-parcels", {
+            "tracking_no": "EMPTY-2", "owner_co_id": 2147483647, "owner_name": "所有商家",
+            "video_id": clip, "photo_ids": [photo],
+        }) as response:
+            result = json.load(response)
+        self.assertTrue(result["ok"])
+        self.assertIn("举证", result["warning"])
+        self.assertIsNone(self.store.get_video(clip)["receipt_id"])
+        rows = self.store.list_receipts(record_type="empty_parcel")
+        self.assertEqual(rows[0]["owner_name"], "货主待确认")
+        self.assertIsNone(rows[0]["video_id"])
+        self.assertEqual(rows[0]["photo_ids"], [])
+        self.store.add_receipt({"tracking_no": "ARRIVED-1", "created_at": f"{self.today} 12:00:00"})
+        with self.request("/api/receipts/export?record_type=empty_parcel") as response:
+            records = list(csv.DictReader(io.StringIO(response.read().decode("utf-8-sig"))))
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["快递单号"], "EMPTY-2")
+        self.assertEqual(records[0]["单据类型"], "空包（仅登记）")
+        self.assertEqual(records[0]["入库总数"], "0")
+
     def test_legacy_receipts_remain_confirmed_after_schema_migration(self):
         receipt_id = self.store.add_receipt({"tracking_no": "LEGACY", "created_at": f"{self.today} 12:00:00"})
         self.store.db.execute("ALTER TABLE receipt_record DROP COLUMN status")

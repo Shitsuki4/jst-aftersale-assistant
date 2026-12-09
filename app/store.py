@@ -111,6 +111,12 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS idx_photo_tracking ON photo_snap(tracking_no);
 
+                CREATE TABLE IF NOT EXISTS empty_parcel_photo (
+                    photo_id INTEGER PRIMARY KEY REFERENCES photo_snap(id) ON DELETE CASCADE,
+                    receipt_id INTEGER NOT NULL REFERENCES receipt_record(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_empty_parcel_photo_receipt ON empty_parcel_photo(receipt_id);
+
                 CREATE TABLE IF NOT EXISTS command_code (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     code TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -245,7 +251,50 @@ class Store:
         with self._lock, self.db:
             self.db.execute("DELETE FROM receipt_record WHERE id=? AND status='pending'", (receipt_id,))
 
-    def _link_receipt_video(self, receipt_id: int) -> bool:
+    def register_empty_parcel(self, record: dict, photo_ids: list[int]) -> tuple[int, bool, bool]:
+        with self._lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            existing = self.db.execute(
+                """
+                SELECT id, video_id FROM receipt_record
+                WHERE status='empty_parcel' AND tracking_no=? AND owner_co_id=?
+                """,
+                (record["tracking_no"], record["owner_co_id"]),
+            ).fetchone()
+            if existing:
+                receipt_id = existing["id"]
+                linked_video = record["video_id"] in (None, existing["video_id"])
+                if record["video_id"] and existing["video_id"] is None:
+                    self.db.execute("UPDATE receipt_record SET video_id=? WHERE id=?", (record["video_id"], receipt_id))
+                    linked_video = self._link_receipt_video(receipt_id, allow_interrupted=True)
+            else:
+                cur = self.db.execute(
+                    """
+                    INSERT INTO receipt_record (
+                        created_at, operator, owner_co_id, owner_name, tracking_no, is_info_order,
+                        order_oid, order_soid, order_type, lc_name, remark, video_id, status
+                    ) VALUES (
+                        :created_at, :operator, :owner_co_id, :owner_name, :tracking_no, :is_info_order,
+                        :order_oid, :order_soid, :order_type, :lc_name, :remark, :video_id, 'empty_parcel'
+                    )
+                    """,
+                    record,
+                )
+                receipt_id = cur.lastrowid
+                linked_video = self._link_receipt_video(receipt_id, allow_interrupted=True)
+            self.db.executemany(
+                """
+                INSERT OR IGNORE INTO empty_parcel_photo(photo_id, receipt_id)
+                SELECT id, ? FROM photo_snap WHERE id=? AND tracking_no=? AND owner_name=?
+                """,
+                ((receipt_id, photo_id, record["tracking_no"], record["evidence_owner_name"]) for photo_id in photo_ids),
+            )
+            linked_photos = {row[0] for row in self.db.execute(
+                "SELECT photo_id FROM empty_parcel_photo WHERE receipt_id=?", (receipt_id,)
+            )}
+            return receipt_id, bool(existing), linked_video and linked_photos.issuperset(photo_ids)
+
+    def _link_receipt_video(self, receipt_id: int, *, allow_interrupted: bool = False) -> bool:
         receipt = self.db.execute(
             "SELECT video_id, tracking_no, owner_co_id FROM receipt_record WHERE id=?",
             (receipt_id,),
@@ -256,9 +305,10 @@ class Store:
             """
             UPDATE video_clip SET receipt_id=?
             WHERE id=? AND tracking_no=? AND owner_co_id=?
-              AND status IN ('recording', 'saved') AND (receipt_id IS NULL OR receipt_id=?)
+              AND (status IN ('recording', 'saved') OR (? AND status='interrupted' AND size_bytes>0))
+              AND (receipt_id IS NULL OR receipt_id=?)
             """,
-            (receipt_id, receipt["video_id"], receipt["tracking_no"], receipt["owner_co_id"], receipt_id),
+            (receipt_id, receipt["video_id"], receipt["tracking_no"], receipt["owner_co_id"], allow_interrupted, receipt_id),
         ).rowcount
         if linked == 1:
             return True
@@ -266,43 +316,52 @@ class Store:
         return False
 
     @staticmethod
-    def _receipt_query(keyword: str, date_from: str, date_to: str) -> tuple[str, list]:
-        where = ["status='confirmed'"]
+    def _receipt_query(keyword: str, date_from: str, date_to: str, record_type: str) -> tuple[str, list]:
+        where = [{
+            "all": "status IN ('confirmed', 'empty_parcel')",
+            "empty_parcel": "status='empty_parcel'",
+        }.get(record_type, "status='confirmed'")]
         params = []
         if keyword:
             like = f"%{keyword.strip()}%"
             where.append(
-                "(tracking_no LIKE ? OR owner_name LIKE ? OR order_soid LIKE ? OR items_json LIKE ? OR as_ids_json LIKE ?)"
+                "(tracking_no LIKE ? OR owner_name LIKE ? OR order_soid LIKE ? OR items_json LIKE ? OR as_ids_json LIKE ? OR remark LIKE ?)"
             )
-            params.extend([like, like, like, like, like])
+            params.extend([like] * 6)
         if date_from:
             where.append("created_at >= ?")
             params.append(date_from.strip() + " 00:00:00")
         if date_to:
             where.append("created_at <= ?")
             params.append(date_to.strip() + " 23:59:59")
-        sql = "SELECT * FROM receipt_record WHERE " + " AND ".join(where) + " ORDER BY id DESC"
+        sql = """
+            SELECT receipt_record.*,
+                   (SELECT group_concat(photo_id) FROM empty_parcel_photo WHERE receipt_id=receipt_record.id) AS photo_ids
+            FROM receipt_record WHERE
+        """ + " AND ".join(where) + " ORDER BY id DESC"
         return sql, params
 
     @staticmethod
     def _receipt_row(row: sqlite3.Row) -> dict:
         receipt = dict(row)
-        receipt.pop("status")
+        receipt["is_empty_parcel"] = receipt.pop("status") == "empty_parcel"
+        receipt["photo_ids"] = [int(pid) for pid in (receipt.pop("photo_ids") or "").split(",") if pid]
         receipt["as_ids"] = json.loads(receipt.pop("as_ids_json") or "[]")
         receipt["io_ids"] = json.loads(receipt.pop("io_ids_json") or "[]")
         receipt["items"] = json.loads(receipt.pop("items_json") or "[]")
         receipt["is_info_order"] = bool(receipt["is_info_order"])
         return receipt
 
-    def list_receipts(self, keyword: str = "", date_from: str = "", date_to: str = "", limit: int = 200) -> list[dict]:
-        sql, params = self._receipt_query(keyword, date_from, date_to)
+    def list_receipts(self, keyword: str = "", date_from: str = "", date_to: str = "", limit: int = 200,
+                      record_type: str = "") -> list[dict]:
+        sql, params = self._receipt_query(keyword, date_from, date_to, record_type)
         params.append(min(1000, max(1, int(limit))))
         with self._lock:
             rows = self.db.execute(sql + " LIMIT ?", params).fetchall()
         return [self._receipt_row(row) for row in rows]
 
-    def iter_receipts(self, keyword: str = "", date_from: str = "", date_to: str = "") -> Iterator[dict]:
-        sql, params = self._receipt_query(keyword, date_from, date_to)
+    def iter_receipts(self, keyword: str = "", date_from: str = "", date_to: str = "", record_type: str = "") -> Iterator[dict]:
+        sql, params = self._receipt_query(keyword, date_from, date_to, record_type)
         with closing(sqlite3.connect(self._db_path)) as db:
             db.row_factory = sqlite3.Row
             for row in db.execute(sql, params):
