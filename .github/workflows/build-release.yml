@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "版本号（例如 1.0.1）"
+        description: "版本号（例如 1.0.2）"
         required: false
-        default: "1.0.1"
+        default: "1.0.2"
 
 permissions:
   contents: write
@@ -40,7 +40,7 @@ jobs:
           } elseif ("${{ github.event.inputs.version }}") {
             $v = "${{ github.event.inputs.version }}"
           } else {
-            $v = "1.0.1"
+            $v = "1.0.2"
           }
           echo "version=$v" >> $env:GITHUB_OUTPUT
 

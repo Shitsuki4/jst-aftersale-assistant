@@ -17,7 +17,7 @@
   #define OutputDir "..\dist\installer"
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.0.1"
+  #define AppVersion "1.0.2"
 #endif
 #ifndef OutputBaseFilename
   #define OutputBaseFilename "AfterSaleAssistant-Setup-v" + AppVersion
